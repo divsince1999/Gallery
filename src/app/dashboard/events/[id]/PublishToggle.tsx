@@ -23,6 +23,8 @@ interface PublishToggleProps {
   eventName: string;
   clientName?: string;
   expiryDate?: string | null;
+  isBlocked?: boolean;
+  blockedReason?: string | null;
 }
 
 const emptySubscribe = () => () => {};
@@ -34,6 +36,8 @@ export default function PublishToggle({
   eventName,
   clientName,
   expiryDate,
+  isBlocked = false,
+  blockedReason,
 }: PublishToggleProps) {
   const [status, setStatus] = useState<"DRAFT" | "PUBLISHED">(initialStatus);
   const [isLoading, setIsLoading] = useState(false);
@@ -154,7 +158,8 @@ export default function PublishToggle({
           <button
             id="toggle-publish-button"
             type="button"
-            disabled={isLoading}
+            disabled={isLoading || isBlocked}
+            title={isBlocked ? "This event is administratively blocked" : undefined}
             onClick={handleToggle}
             className={`inline-flex items-center px-4 py-2 border text-sm font-medium rounded-md shadow-sm transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 ${
               isPublished
@@ -188,6 +193,11 @@ export default function PublishToggle({
         </div>
       )}
 
+      {isBlocked && (
+        <div className="mt-4 p-4 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+          <strong>Administrative Restriction:</strong> This event is blocked and cannot be published. {blockedReason ? `Reason: ${blockedReason}` : ""}
+        </div>
+      )}
       {/* Warning when Unpublished (Draft) */}
       {!isPublished && (
         <div

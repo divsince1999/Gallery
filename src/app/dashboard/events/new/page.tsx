@@ -1,8 +1,11 @@
+import { requireActivePhotographer } from "@/lib/auth-guards";
 import { createEvent } from "../actions";
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 
-export default function NewEventPage() {
+export default async function NewEventPage() {
+  await requireActivePhotographer();
+
   return (
     <div className="max-w-2xl mx-auto space-y-6">
       <div className="flex items-center">

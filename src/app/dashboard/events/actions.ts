@@ -1,8 +1,7 @@
 "use server";
 
 import { prisma } from "@/lib/db";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { requireActivePhotographer } from "@/lib/auth-guards";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { randomBytes } from "crypto";
@@ -14,11 +13,7 @@ function generatePublicId() {
 }
 
 export async function createEvent(formData: FormData) {
-  const session = await getServerSession(authOptions);
-
-  if (!session?.user?.id) {
-    throw new Error("Unauthorized");
-  }
+  const account = await requireActivePhotographer();
 
   const name = formData.get("name") as string;
   const clientName = formData.get("clientName") as string;
@@ -43,22 +38,31 @@ export async function createEvent(formData: FormData) {
     expiryDate = parsedExpiry;
   }
 
-  const photographerId = session.user.id;
-  let event;
+  let createdEvent;
   let retries = 3;
 
   while (retries > 0) {
     try {
       const publicId = generatePublicId();
-      event = await prisma.event.create({
-        data: {
-          publicId,
-          name,
-          clientName,
-          date,
-          expiryDate,
-          photographerId,
-        },
+      createdEvent = await prisma.$transaction(async (tx) => {
+        // Serialized check: verify photographer is still ACTIVE under lock
+        const [locked] = await tx.$queryRaw<Array<{ status: string }>>`
+          SELECT "status" FROM "Photographer" WHERE "id" = ${account.id} FOR UPDATE
+        `;
+        if (!locked || locked.status !== "ACTIVE") {
+          throw new Error("Account is suspended");
+        }
+
+        return tx.event.create({
+          data: {
+            publicId,
+            name,
+            clientName,
+            date,
+            expiryDate,
+            photographerId: account.id,
+          },
+        });
       });
       break; // Success
     } catch (error) {
@@ -76,8 +80,8 @@ export async function createEvent(formData: FormData) {
     }
   }
 
-  if (event) {
+  if (createdEvent) {
     revalidatePath("/dashboard");
-    redirect(`/dashboard/events/${event.id}`);
+    redirect(`/dashboard/events/${createdEvent.id}`);
   }
 }

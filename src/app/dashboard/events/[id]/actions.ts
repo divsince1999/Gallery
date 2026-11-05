@@ -1,7 +1,6 @@
 "use server";
 
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 import { r2Client, R2_BUCKET_NAME } from "@/lib/r2";
 import { PutObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
@@ -16,11 +15,8 @@ export async function generateUploadUrl(
   fileMetadata: { name: string; size: number; type: string },
   retryPhotoId?: string
 ) {
-  // 1. Authenticate the session
-  const session = await getServerSession(authOptions);
-  if (!session?.user?.id) {
-    throw new Error("Unauthenticated");
-  }
+  // 1. Authenticate and enforce active database status
+  const account = await requireActivePhotographer();
 
   // 2. Metadata Validation
   if (!fileMetadata.name || !fileMetadata.size || !fileMetadata.type) {
@@ -36,109 +32,107 @@ export async function generateUploadUrl(
     throw new Error("Unsupported file type");
   }
 
-  // 3. Retrieve Event and Verify Ownership
-  const event = await prisma.event.findUnique({
-    where: { id: eventId },
-    select: { photographerId: true, id: true },
-  });
-
-  if (!event) {
-    throw new Error("Event not found");
-  }
-
-  if (event.photographerId !== session.user.id) {
-    throw new Error("Unauthorized to upload to this event");
-  }
-
-  // 4 & 5. Race-safe find/create with Advisory Lock
-  let photo;
-
-  if (retryPhotoId) {
-    photo = await prisma.photo.findUnique({ where: { id: retryPhotoId } });
-    if (!photo || photo.eventId !== event.id) {
-      throw new Error("Invalid photo record for retry");
+  // 3-8. Transactional serialization following Level 1 (Photographer) -> Level 2 (Event) -> Level 2.5 (upload advisory lock) -> Level 3 (Photo)
+  return await prisma.$transaction(async (tx) => {
+    // Level 1: Lock Photographer FOR UPDATE
+    const [photographer] = await tx.$queryRaw<Array<{ status: string }>>`
+      SELECT "status" FROM "Photographer" WHERE "id" = ${account.id} FOR UPDATE
+    `;
+    if (!photographer || photographer.status !== "ACTIVE") {
+      throw new Error("Account is suspended");
     }
-  } else {
-    // Generate a unique lock key based on event + file signature
-    const lockKey = `upload:${event.id}:${fileMetadata.name}:${fileMetadata.size}`;
 
-    // Array-based batch transaction: no 5-second JS-DB timeout roundtrip.
-    const [, , existingRecords] = await prisma.$transaction([
-      prisma.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`,
-      prisma.$executeRaw`
+    // Level 2: Lock Event FOR UPDATE
+    const [event] = await tx.$queryRaw<Array<{ id: string; photographerId: string; isBlocked: boolean }>>`
+      SELECT "id", "photographerId", "isBlocked"
+      FROM "Event"
+      WHERE "id" = ${eventId}
+      FOR UPDATE
+    `;
+    if (!event) {
+      throw new Error("Event not found");
+    }
+    if (event.photographerId !== account.id) {
+      throw new Error("Unauthorized to upload to this event");
+    }
+    if (event.isBlocked) {
+      throw new Error("Event is administratively blocked");
+    }
+
+    // Level 2.5 & 3: Race-safe find/create with Advisory Lock & Photo insertion
+    let photoIdToUse: string;
+
+    if (retryPhotoId) {
+      const existing = await tx.photo.findUnique({ where: { id: retryPhotoId } });
+      if (!existing || existing.eventId !== event.id || existing.status !== "PENDING") {
+        throw new Error("Invalid photo record for retry");
+      }
+      photoIdToUse = existing.id;
+    } else {
+      const lockKey = `upload:${event.id}:${fileMetadata.name}:${fileMetadata.size}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+      await tx.$executeRaw`
         INSERT INTO "Photo" ("id", "eventId", "fileName", "fileSize", "mimeType", "status", "createdAt", "updatedAt")
         SELECT gen_random_uuid(), ${event.id}, ${fileMetadata.name}, ${fileMetadata.size}, ${fileMetadata.type}, 'PENDING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
         WHERE NOT EXISTS (
-          SELECT 1 FROM "Photo" 
+          SELECT 1 FROM "Photo"
           WHERE "eventId" = ${event.id}
             AND "fileName" = ${fileMetadata.name}
             AND "fileSize" = ${fileMetadata.size}
             AND "status" IN ('PENDING', 'UPLOADED', 'PROCESSING', 'READY', 'FAILED')
         )
-      `,
-      prisma.photo.findMany({
+      `;
+      const existingRecords = await tx.photo.findMany({
         where: {
           eventId: event.id,
           fileName: fileMetadata.name,
           fileSize: fileMetadata.size,
           status: { in: ["PENDING", "UPLOADED", "PROCESSING", "READY", "FAILED"] },
         },
-      }),
-    ]);
-
-    // Explicitly prioritize progressed statuses over PENDING
-    const progressed = existingRecords.find((r) => r.status !== "PENDING");
-    if (progressed) {
-      return { duplicate: true };
+      });
+      const progressed = existingRecords.find((r) => r.status !== "PENDING");
+      if (progressed) {
+        return { duplicate: true as const };
+      }
+      const pending = existingRecords.find((r) => r.status === "PENDING");
+      if (!pending) {
+        throw new Error("Failed to create or retrieve photo record");
+      }
+      photoIdToUse = pending.id;
     }
 
-    const pending = existingRecords.find((r) => r.status === "PENDING");
-    if (!pending) {
-      throw new Error("Failed to create or retrieve photo record");
-    }
-    
-    photo = pending;
-  }
+    const objectKey = `events/${event.id}/originals/${photoIdToUse}`;
+    await tx.photo.update({
+      where: { id: photoIdToUse },
+      data: { originalKey: objectKey },
+    });
 
-  // 6. Generate R2 key structure
-  const objectKey = `events/${event.id}/originals/${photo.id}`;
+    // Local CPU-only SigV4 URL signing before commit
+    const command = new PutObjectCommand({
+      Bucket: R2_BUCKET_NAME,
+      Key: objectKey,
+      ContentType: fileMetadata.type,
+    });
+    const url = await getSignedUrl(r2Client, command, { expiresIn: 900 });
 
-  // 7. Update Photo record with the key
-  await prisma.photo.update({
-    where: { id: photo.id },
-    data: { originalKey: objectKey },
+    return {
+      url,
+      photoId: photoIdToUse,
+      duplicate: false as const,
+    };
   });
-
-  // 8. Generate presigned PUT URL
-  const command = new PutObjectCommand({
-    Bucket: R2_BUCKET_NAME,
-    Key: objectKey,
-    ContentType: fileMetadata.type,
-  });
-
-  // URL expires in 15 minutes
-  const url = await getSignedUrl(r2Client, command, { expiresIn: 900 });
-
-  return {
-    url,
-    photoId: photo.id,
-    duplicate: false,
-  };
 }
 
 export async function verifyUpload(photoId: string) {
-  // 1. Authenticate the session
-  const session = await getServerSession(authOptions);
-  if (!session?.user?.id) {
-    throw new Error("Unauthenticated");
-  }
+  // Phase 1: Authenticate and check active database status
+  const account = await requireActivePhotographer();
 
-  // 2. Retrieve Photo and corresponding Event to verify ownership
+  // Retrieve Photo and corresponding Event to verify preliminary ownership & unblocked status
   const photo = await prisma.photo.findUnique({
     where: { id: photoId },
     include: {
       event: {
-        select: { photographerId: true },
+        select: { id: true, photographerId: true, isBlocked: true },
       },
     },
   });
@@ -147,11 +141,15 @@ export async function verifyUpload(photoId: string) {
     throw new Error("Photo not found");
   }
 
-  if (photo.event.photographerId !== session.user.id) {
+  if (photo.event.photographerId !== account.id) {
     throw new Error("Unauthorized");
   }
 
-  // 3. Verify object actually exists in R2
+  if (photo.event.isBlocked) {
+    throw new Error("Event is administratively blocked");
+  }
+
+  // Phase 2: External R2 HeadObject verification (no DB locks held during network I/O)
   try {
     const command = new HeadObjectCommand({
       Bucket: R2_BUCKET_NAME,
@@ -159,20 +157,39 @@ export async function verifyUpload(photoId: string) {
     });
     await r2Client.send(command);
   } catch {
-    // Note: We intentionally leave it PENDING if not found or error, as requested.
     throw new Error("File not found in R2 or upload incomplete");
   }
 
-  // 4. Mark as UPLOADED if it was PENDING
-  const result = await prisma.photo.updateMany({
-    where: { id: photoId, status: "PENDING" },
-    data: { status: "UPLOADED" },
-  });
+  // Phase 3: Serialized State-Transition Transaction (Photographer -> Event -> Photo)
+  await prisma.$transaction(async (tx) => {
+    // Level 1: Lock Photographer FOR UPDATE
+    const [photographer] = await tx.$queryRaw<Array<{ status: string }>>`
+      SELECT "status" FROM "Photographer" WHERE "id" = ${account.id} FOR UPDATE
+    `;
+    if (!photographer || photographer.status !== "ACTIVE") {
+      throw new Error("Account is suspended");
+    }
 
-  if (result.count === 0) {
-    // If count is 0, the photo was already UPLOADED or further along, or didn't exist.
-    // It's safe to return success since it's not PENDING anymore.
-  }
+    // Level 2: Lock Event FOR UPDATE
+    const [event] = await tx.$queryRaw<Array<{ id: string; photographerId: string; isBlocked: boolean }>>`
+      SELECT "id", "photographerId", "isBlocked"
+      FROM "Event"
+      WHERE "id" = ${photo.eventId}
+      FOR UPDATE
+    `;
+    if (!event || event.photographerId !== account.id) {
+      throw new Error("Unauthorized");
+    }
+    if (event.isBlocked) {
+      throw new Error("Event is administratively blocked");
+    }
+
+    // Level 3: Conditional transition PENDING -> UPLOADED
+    await tx.photo.updateMany({
+      where: { id: photoId, eventId: event.id, status: "PENDING" },
+      data: { status: "UPLOADED" },
+    });
+  });
 
   return { success: true };
 }
@@ -181,37 +198,53 @@ export async function togglePublishEvent(
   eventId: string,
   newStatus: "DRAFT" | "PUBLISHED"
 ) {
-  const session = await getServerSession(authOptions);
-  if (!session?.user?.id) {
-    throw new Error("Unauthenticated");
-  }
+  const account = await requireActivePhotographer();
 
   if (newStatus !== "DRAFT" && newStatus !== "PUBLISHED") {
     throw new Error("Invalid status");
   }
 
-  const event = await prisma.event.findUnique({
-    where: { id: eventId },
-    select: { photographerId: true, publicId: true },
-  });
+  // Serialized transaction following Level 1 (Photographer) -> Level 2 (Event)
+  const updatedEvent = await prisma.$transaction(async (tx) => {
+    // Level 1: Lock Photographer FOR UPDATE
+    const [photographer] = await tx.$queryRaw<Array<{ status: string }>>`
+      SELECT "status" FROM "Photographer" WHERE "id" = ${account.id} FOR UPDATE
+    `;
+    if (!photographer || photographer.status !== "ACTIVE") {
+      throw new Error("Account is suspended");
+    }
 
-  if (!event) {
-    throw new Error("Event not found");
-  }
+    // Level 2: Lock Event FOR UPDATE
+    const [event] = await tx.$queryRaw<Array<{
+      id: string;
+      photographerId: string;
+      publicId: string;
+      isBlocked: boolean;
+    }>>`
+      SELECT "id", "photographerId", "publicId", "isBlocked"
+      FROM "Event"
+      WHERE "id" = ${eventId}
+      FOR UPDATE
+    `;
+    if (!event) {
+      throw new Error("Event not found");
+    }
+    if (event.photographerId !== account.id) {
+      throw new Error("Unauthorized");
+    }
+    if (event.isBlocked) {
+      throw new Error("Event is administratively blocked and cannot be published or modified");
+    }
 
-  if (event.photographerId !== session.user.id) {
-    throw new Error("Unauthorized");
-  }
-
-  const updatedEvent = await prisma.event.update({
-    where: { id: eventId },
-    data: { status: newStatus },
+    // Mutate status while holding locks
+    return tx.event.update({
+      where: { id: eventId },
+      data: { status: newStatus },
+    });
   });
 
   revalidatePath(`/dashboard/events/${eventId}`);
-  revalidatePath(`/gallery/${event.publicId}`);
+  revalidatePath(`/gallery/${updatedEvent.publicId}`);
 
   return { success: true, status: updatedEvent.status };
 }
-
-

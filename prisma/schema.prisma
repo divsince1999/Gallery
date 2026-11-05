@@ -9,15 +9,22 @@ datasource db {
 }
 
 model Photographer {
-  id            String     @id @default(uuid())
-  email         String     @unique
-  passwordHash  String
-  name          String?
-  createdAt     DateTime   @default(now())
-  updatedAt     DateTime   @updatedAt
+  id               String     @id @default(uuid())
+  email            String     @unique
+  passwordHash     String
+  name             String?
+  role             String     @default("PHOTOGRAPHER") // CHECK: 'PHOTOGRAPHER' | 'ADMIN'
+  status           String     @default("ACTIVE")       // CHECK: 'ACTIVE' | 'SUSPENDED'
+  suspendedAt      DateTime?
+  suspensionReason String?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
   
-  brandKit      BrandKit?
-  events        Event[]
+  brandKit         BrandKit?
+  events           Event[]
+
+  @@index([role])
+  @@index([status])
 }
 
 model BrandKit {
@@ -32,52 +39,78 @@ model BrandKit {
 }
 
 model Event {
-  id            String       @id @default(uuid()) // Internal UUID
-  publicId      String       @unique // Cryptographically random for public URLs
+  id             String       @id @default(uuid()) // Internal UUID
+  publicId       String       @unique // Cryptographically random for public URLs
   photographerId String
-  name          String
-  clientName    String
-  date          DateTime
-  status        String       @default("DRAFT") // DRAFT, PUBLISHED
-  expiryDate    DateTime?
+  name           String
+  clientName     String
+  date           DateTime
+  status         String       @default("DRAFT") // CHECK: 'DRAFT' | 'PUBLISHED'
+  expiryDate     DateTime?
+
+  // Administrative Blocking (Independent from photographer DRAFT/PUBLISHED status)
+  isBlocked      Boolean      @default(false)
+  blockedAt      DateTime?
+  blockedReason  String?
   
   // Storage Accounting
-  photoCount    Int          @default(0)
-  storageBytes  BigInt       @default(0)
+  photoCount     Int          @default(0)
+  storageBytes   BigInt       @default(0)
   
-  createdAt     DateTime     @default(now())
-  updatedAt     DateTime     @updatedAt
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
-  photographer  Photographer @relation(fields: [photographerId], references: [id])
-  photos        Photo[]
+  photographer   Photographer @relation(fields: [photographerId], references: [id])
+  photos         Photo[]
 
   @@index([photographerId])
+  @@index([isBlocked])
 }
 
 model Photo {
-  id                String   @id @default(uuid()) // Internal UUID
-  eventId           String
-  originalKey       String?  // R2 key based on UUIDs
-  webKey            String?  
-  thumbKey          String?  
-  status            String   @default("PENDING") // PENDING, UPLOADING, UPLOADED, PROCESSING, READY, FAILED
-  processingError   String?  // Error context for FAILED state
-  processingAttempts Int     @default(0)
-  fileName          String   
-  fileSize          BigInt   
-  mimeType          String
-  width             Int?
-  height            Int?
+  id                       String    @id @default(uuid()) // Internal UUID
+  eventId                  String
+  originalKey              String?   // R2 key based on UUIDs
+  webKey                   String?  
+  thumbKey                 String?  
+  status                   String    @default("PENDING") // PENDING, UPLOADING, UPLOADED, PROCESSING, READY, FAILED
+  processingError          String?   // Error context for FAILED state
+  processingAttempts       Int       @default(0) // Optimistic fencing token counter (max 3 attempts)
+  processingLeaseExpiresAt DateTime? // Explicit processing worker lease expiration timestamp
+  fileName                 String   
+  fileSize                 BigInt   
+  mimeType                 String
+  width                    Int?
+  height                   Int?
   
   // Storage Accounting (Granular)
-  originalSizeBytes BigInt?
-  webSizeBytes      BigInt?
-  thumbSizeBytes    BigInt?
+  originalSizeBytes        BigInt?
+  webSizeBytes             BigInt?
+  thumbSizeBytes           BigInt?
   
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
 
-  event             Event    @relation(fields: [eventId], references: [id])
+  event                    Event     @relation(fields: [eventId], references: [id])
 
   @@index([eventId])
+  @@index([eventId, status, createdAt])
+  @@index([status, processingLeaseExpiresAt])
+}
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  actorId     String   // Plain string ID (no FK cascade) to preserve history if user is deleted
+  actorEmail  String   // Snapshot of actor email at event time
+  action      String   // e.g., 'PHOTOGRAPHER_SUSPENDED', 'PHOTOGRAPHER_REACTIVATED', 'EVENT_BLOCKED', 'EVENT_UNBLOCKED', 'ADMIN_PROVISIONED'
+  targetType  String   // 'PHOTOGRAPHER' | 'EVENT'
+  targetId    String   // Plain string ID of target entity
+  reason      String?  // Administrative justification
+  metadata    Json     @default("{}") // Contains before/after state diffs and context; matches DEFAULT '{}'::jsonb
+  createdAt   DateTime @default(now())
+
+  @@index([targetType, targetId])
+  @@index([actorId])
+  @@index([action])
+  @@index([createdAt])
 }

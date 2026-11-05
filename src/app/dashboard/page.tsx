@@ -1,20 +1,15 @@
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 import Link from "next/link";
-import { Plus, Calendar, User as UserIcon } from "lucide-react";
+import { Plus, Calendar, User as UserIcon, ShieldAlert } from "lucide-react";
 
 export default async function DashboardPage() {
-  const session = await getServerSession(authOptions);
-
-  if (!session?.user?.id) {
-    return null;
-  }
+  const account = await requireActivePhotographer();
 
   // Fetch only the events belonging to the authenticated photographer
   const events = await prisma.event.findMany({
     where: {
-      photographerId: session.user.id,
+      photographerId: account.id,
     },
     orderBy: {
       date: "desc",
@@ -33,9 +28,11 @@ export default async function DashboardPage() {
           Create New Event
         </Link>
       </div>
-      
+
       <div className="bg-white shadow rounded-lg p-6 mb-8">
-        <h2 className="text-xl font-semibold mb-4">Welcome back, {session?.user?.name || session?.user?.email}!</h2>
+        <h2 className="text-xl font-semibold mb-4">
+          Welcome back, {account.name || account.email}!
+        </h2>
         <p className="text-gray-600">
           This is your V1 gallery dashboard. You can manage your profile, configure your brand kit, and create events.
         </p>
@@ -56,7 +53,15 @@ export default async function DashboardPage() {
                 <Link href={`/dashboard/events/${event.id}`} className="block hover:bg-gray-50">
                   <div className="px-6 py-4 flex items-center justify-between">
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-blue-600 truncate">{event.name}</p>
+                      <div className="flex items-center space-x-2">
+                        <p className="text-sm font-medium text-blue-600 truncate">{event.name}</p>
+                        {event.isBlocked && (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-800">
+                            <ShieldAlert className="w-3 h-3 mr-1" />
+                            Blocked
+                          </span>
+                        )}
+                      </div>
                       <div className="mt-2 flex items-center text-sm text-gray-500 space-x-4">
                         <div className="flex items-center">
                           <UserIcon className="flex-shrink-0 mr-1.5 h-4 w-4 text-gray-400" />
@@ -68,7 +73,7 @@ export default async function DashboardPage() {
                         </div>
                       </div>
                     </div>
-                    <div className="ml-5 flex-shrink-0">
+                    <div className="ml-5 flex-shrink-0 flex items-center space-x-2">
                       <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-800">
                         {event.status}
                       </span>

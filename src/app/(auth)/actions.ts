@@ -28,6 +28,8 @@ export async function signup(formData: FormData) {
       email,
       passwordHash,
       name,
+      role: "PHOTOGRAPHER",
+      status: "ACTIVE",
     },
   });
 

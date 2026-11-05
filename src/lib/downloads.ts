@@ -14,8 +14,9 @@ export interface DownloadResult {
  * Validates public event access, photo readiness, and generates a 5-minute
  * presigned GET URL for the original file in the private R2 bucket.
  * 
- * Returns null if any security check fails (event not found, draft, expired,
- * photo not found, photo belongs to another event, photo not READY, or missing originalKey).
+ * Returns null if any security check fails (event not found, draft, administratively blocked,
+ * owning photographer suspended, expired, photo not found, photo belongs to another event,
+ * photo not READY, or missing originalKey).
  */
 export async function generatePhotoDownloadUrl(
   publicId: string,
@@ -29,17 +30,28 @@ export async function generatePhotoDownloadUrl(
     return null;
   }
 
-  // 2. Query Event and enforce published + unexpired status
+  // 2. Query Event and enforce published, unblocked, and active photographer status
   const event = await prisma.event.findUnique({
     where: { publicId },
     select: {
       id: true,
       status: true,
+      isBlocked: true,
       expiryDate: true,
+      photographer: {
+        select: {
+          status: true,
+        },
+      },
     },
   });
 
-  if (!event || event.status !== "PUBLISHED") {
+  if (
+    !event ||
+    event.status !== "PUBLISHED" ||
+    event.isBlocked ||
+    event.photographer.status !== "ACTIVE"
+  ) {
     return null;
   }
 

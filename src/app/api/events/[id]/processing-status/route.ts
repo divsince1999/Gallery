@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 
 export async function GET(
@@ -8,8 +7,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
+    let account;
+    try {
+      account = await requireActivePhotographer();
+    } catch {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
@@ -17,49 +18,82 @@ export async function GET(
 
     const event = await prisma.event.findUnique({
       where: { id: eventId },
-      select: { photographerId: true },
+      select: { photographerId: true, isBlocked: true },
     });
 
-    if (!event || event.photographerId !== session.user.id) {
+    if (!event || event.photographerId !== account.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const fiveMinsAgo = new Date(Date.now() - 5 * 60 * 1000);
+    if (event.isBlocked) {
+      return NextResponse.json(
+        { error: "Event is administratively blocked" },
+        { status: 403 }
+      );
+    }
 
-    // Find photos that need processing
+    // Terminal cleanup sweep: expired 3rd attempts transition safely to FAILED
+    await prisma.$executeRaw`
+      UPDATE "Photo"
+      SET
+        "status" = 'FAILED',
+        "processingError" = 'Processing lease expired after maximum attempts (3)',
+        "processingLeaseExpiresAt" = NULL,
+        "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "eventId" = ${eventId}
+        AND "status" = 'PROCESSING'
+        AND "processingAttempts" >= 3
+        AND "processingLeaseExpiresAt" IS NOT NULL
+        AND "processingLeaseExpiresAt" <= CURRENT_TIMESTAMP
+    `;
+
+    // Find photos that need processing (attempts < 3)
     const photos = await prisma.photo.findMany({
       where: {
         eventId,
+        processingAttempts: { lt: 3 },
         OR: [
           { status: "UPLOADED" },
-          { status: "PROCESSING", updatedAt: { lt: fiveMinsAgo } },
-          { status: "FAILED", processingAttempts: { lt: 3 } },
-        ]
+          {
+            status: "PROCESSING",
+            processingLeaseExpiresAt: { lte: new Date() },
+          },
+          { status: "FAILED" },
+        ],
       },
       select: { id: true, status: true, fileName: true, processingAttempts: true },
     });
 
     const pendingCount = await prisma.photo.count({
-      where: { eventId, status: "PENDING" }
+      where: { eventId, status: "PENDING" },
     });
 
     const processingCount = await prisma.photo.count({
-      where: { eventId, status: "PROCESSING", updatedAt: { gte: fiveMinsAgo } }
+      where: {
+        eventId,
+        status: "PROCESSING",
+        OR: [
+          { processingLeaseExpiresAt: { gt: new Date() } },
+          { processingLeaseExpiresAt: null },
+        ],
+      },
     });
-    
+
     const readyCount = await prisma.photo.count({
-      where: { eventId, status: "READY" }
+      where: { eventId, status: "READY" },
     });
-    
+
     const failedCount = await prisma.photo.count({
-      where: { eventId, status: "FAILED" }
+      where: { eventId, status: "FAILED" },
     });
 
-    return NextResponse.json({ 
-      photosToProcess: photos,
-      stats: { pendingCount, processingCount, readyCount, failedCount }
-    }, { status: 200 });
-
+    return NextResponse.json(
+      {
+        photosToProcess: photos,
+        stats: { pendingCount, processingCount, readyCount, failedCount },
+      },
+      { status: 200 }
+    );
   } catch (error) {
     console.error("Processing status API error:", error);
     return NextResponse.json(

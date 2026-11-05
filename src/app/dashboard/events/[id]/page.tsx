@@ -1,9 +1,8 @@
+import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
-import { notFound, redirect } from "next/navigation";
+import { notFound } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, Calendar, User as UserIcon, Clock } from "lucide-react";
+import { ArrowLeft, Calendar, User as UserIcon, Clock, ShieldAlert } from "lucide-react";
 import BulkUploader from "./BulkUploader";
 import ProcessingDriver from "./ProcessingDriver";
 import GalleryGrid from "./GalleryGrid";
@@ -14,12 +13,7 @@ export default async function EventDetailsPage({
 }: {
   params: Promise<{ id: string }>;
 }) {
-  const session = await getServerSession(authOptions);
-
-  if (!session?.user?.id) {
-    redirect("/login");
-  }
-
+  const account = await requireActivePhotographer();
   const { id } = await params;
 
   const event = await prisma.event.findUnique({
@@ -41,7 +35,7 @@ export default async function EventDetailsPage({
   });
 
   // Authorization check: Does the event exist and belong to the current user?
-  if (!event || event.photographerId !== session.user.id) {
+  if (!event || event.photographerId !== account.id) {
     notFound(); // Important: we return 404 to avoid leaking existence of other users' events
   }
 
@@ -56,6 +50,25 @@ export default async function EventDetailsPage({
         </div>
       </div>
 
+      {event.isBlocked && (
+        <div className="bg-red-50 border-l-4 border-red-500 p-4 rounded-md">
+          <div className="flex items-start">
+            <ShieldAlert className="h-5 w-5 text-red-600 mt-0.5 mr-3 flex-shrink-0" />
+            <div>
+              <h3 className="text-sm font-semibold text-red-800">
+                Event Administratively Blocked
+              </h3>
+              <p className="mt-1 text-xs text-red-700">
+                {event.blockedReason || "This event has been administratively restricted by platform administrators."}
+              </p>
+              <p className="mt-1 text-xs text-red-600">
+                While blocked, this event cannot be published, photos cannot be uploaded or processed, and public gallery access is disabled.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       <PublishToggle
         eventId={event.id}
         initialStatus={event.status as "DRAFT" | "PUBLISHED"}
@@ -63,6 +76,8 @@ export default async function EventDetailsPage({
         eventName={event.name}
         clientName={event.clientName}
         expiryDate={event.expiryDate ? event.expiryDate.toISOString() : null}
+        isBlocked={event.isBlocked}
+        blockedReason={event.blockedReason}
       />
 
       <div className="bg-white shadow rounded-lg overflow-hidden">
@@ -96,6 +111,16 @@ export default async function EventDetailsPage({
               </dd>
             </div>
             <div className="sm:col-span-1">
+              <dt className="text-sm font-medium text-gray-500">Administrative Status</dt>
+              <dd className="mt-1 text-sm text-gray-900">
+                {event.isBlocked ? (
+                  <span className="text-red-600 font-semibold">Blocked</span>
+                ) : (
+                  <span className="text-green-600 font-semibold">Normal (Unblocked)</span>
+                )}
+              </dd>
+            </div>
+            <div className="sm:col-span-1">
               <dt className="text-sm font-medium text-gray-500">Internal ID</dt>
               <dd className="mt-1 text-sm text-gray-900 font-mono">{event.id}</dd>
             </div>
@@ -107,22 +132,26 @@ export default async function EventDetailsPage({
         </div>
       </div>
       
-      <div className="bg-blue-50 border-l-4 border-blue-400 p-4">
-        <div className="flex">
-          <div className="ml-3">
-            <p className="text-sm text-blue-700">
-              Bulk Photo Uploader is active.
-            </p>
+      {!event.isBlocked && (
+        <>
+          <div className="bg-blue-50 border-l-4 border-blue-400 p-4">
+            <div className="flex">
+              <div className="ml-3">
+                <p className="text-sm text-blue-700">
+                  Bulk Photo Uploader is active.
+                </p>
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
 
-      <ProcessingDriver eventId={event.id} />
-      <BulkUploader eventId={event.id} />
+          <ProcessingDriver eventId={event.id} />
+          <BulkUploader eventId={event.id} />
+        </>
+      )}
 
       <div className="pt-8 border-t border-gray-200">
         <h2 className="text-2xl font-bold text-gray-900 mb-6">Photographer Gallery</h2>
-        <GalleryGrid photos={event.photos} />
+        <GalleryGrid photos={event.photos} eventId={id} />
       </div>
     </div>
   );

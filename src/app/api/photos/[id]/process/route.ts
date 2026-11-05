@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { requireActivePhotographer } from "@/lib/auth-guards";
 import { processPhotoCore } from "@/lib/processing";
 
 // Configure maximum duration for serverless function (Vercel)
-// Keep it high enough for image processing (60 seconds)
 export const maxDuration = 60;
 
 export async function POST(
@@ -12,17 +10,22 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
+    let account;
+    try {
+      account = await requireActivePhotographer();
+    } catch {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id: photoId } = await params;
 
-    const result = await processPhotoCore(photoId, session.user.id);
+    const result = await processPhotoCore(photoId, account.id);
 
     if (result.skipped) {
-      return NextResponse.json({ message: "Skipped", reason: result.reason }, { status: 200 });
+      return NextResponse.json(
+        { message: "Skipped", reason: result.reason },
+        { status: 200 }
+      );
     }
 
     if (!result.success) {
