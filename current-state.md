@@ -1,6 +1,6 @@
 # Gallery — Current State
 
-_Last updated: 2026-10-17_
+_Last updated: 2026-10-29_
 
 ## Product
 White-label, ad-free photo gallery platform for Indian photographers.
@@ -16,11 +16,13 @@ V1
 - Optional Gallery Expiry (creation form input + server validation + database persistence) — IMPLEMENTED & VERIFIED
 - Individual Original Downloads (short-lived presigned GET URLs from private bucket + access control + download UI) — IMPLEMENTED & VERIFIED
 - Gallery Sharing and QR Codes (copy link + WhatsApp share + dynamic QR code generator + download PNG + draft/expiry protection + client share modal) — IMPLEMENTED & VERIFIED
-- Overall V1 Status: CORE V1 COMPLETE (All core photographer and client gallery workflows implemented and verified)
+- Production Deployment & R2 Upload Stabilization (Vercel Production + Cloudflare R2 `gallery-originals-prod` + SigV4 presigned upload fix + Prisma connection pool reuse) — VERIFIED & LIVE
+- Overall V1 Status: PRODUCTION READY & VERIFIED LIVE (Core V1 deployed, stabilized, and verified on Vercel at `https://gallery-peach-gamma-87.vercel.app`)
 
 ## Phase 1 Completed
 - Next.js + TypeScript + Tailwind
 - PostgreSQL + Prisma
+- Prisma Client global singleton reuse across serverless executions (`src/lib/db.ts`)
 - Auth.js credentials authentication
 - bcryptjs password hashing
 - Photographer signup/login/logout
@@ -40,10 +42,16 @@ V1
 - Event publishing and expiry: photographers can toggle between DRAFT and PUBLISHED; optional gallery expiry date can be set during creation or left blank for no expiration; expired galleries return 404.
 
 ### Cloudflare R2
-- Two buckets:
-  - `gallery-storage-dev` (private) — originals under `events/{eventId}/originals/{photoId}`
-  - `gallery-public` (public) — `events/{eventId}/web/{photoId}.webp` and `events/{eventId}/thumbs/{photoId}.webp`
-- Env: `R2_BUCKET_NAME`, `R2_PUBLIC_BUCKET_NAME`, `NEXT_PUBLIC_R2_PUBLIC_URL`.
+- Storage Environments:
+  - Development Private Bucket: `gallery-storage-dev` — originals under `events/{eventId}/originals/{photoId}`
+  - Production Private Bucket: `gallery-originals-prod` (Asia-Pacific / APAC location hint) — originals under `events/{eventId}/originals/{photoId}`
+  - Public Bucket: `gallery-public` — `events/{eventId}/web/{photoId}.webp` and `events/{eventId}/thumbs/{photoId}.webp`
+- Env: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_PUBLIC_BUCKET_NAME`, `NEXT_PUBLIC_R2_PUBLIC_URL`.
+- S3 Client Configuration (`src/lib/r2.ts`):
+  - `region: "auto"`
+  - `endpoint: https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`
+  - `requestChecksumCalculation: "WHEN_REQUIRED"`
+  - `responseChecksumValidation: "WHEN_REQUIRED"`
 - Verified: public web/thumb URLs return 200 `image/webp`; original URL returns 404 from public CDN.
 
 ### Photo records
@@ -52,6 +60,7 @@ V1
 
 ### Presigned uploads
 - `generateUploadUrl`: auth + ownership, JPEG/PNG/WebP only (HEIC rejected), 50 MB max, race-safe Photo creation (advisory lock, array-based transaction), duplicate detection across all five statuses, 15-minute presigned PUT.
+- SigV4 Header Cleanliness: `PutObjectCommand` omits `ContentLength` and sets `requestChecksumCalculation: "WHEN_REQUIRED"` in `S3Client`, ensuring generated presigned PUT URLs produce clean `X-Amz-SignedHeaders=host`. This eliminates AWS SDK v3 checksum mismatches and browser `HTTP 403 Forbidden` signature errors on direct uploads.
 - `verifyUpload`: `HeadObject` existence check, strict `PENDING → UPLOADED`.
 
 ### Bulk uploader
@@ -99,7 +108,7 @@ V1
   3. Confirms event is not expired (expired events return 404).
   4. Confirms photo exists and strictly belongs to that event (cross-event tampering returns 404).
   5. Confirms photo status is `READY` (non-ready, pending, or failed photos return 404).
-  6. Confirms `originalKey` presence in private `gallery-storage-dev` bucket.
+  6. Confirms `originalKey` presence in private originals bucket (`R2_BUCKET_NAME`).
 - Signs a 5-minute (`expiresIn: 300`) presigned GET URL with `ResponseContentDisposition: attachment; filename="${encodeURIComponent(photo.fileName)}"`.
 - Returns a `302 Found` redirect with `Cache-Control: no-store, max-age=0`.
 - Client Gallery UI: Download button integrated into both grid tiles (hover) and fullscreen lightbox viewer controls (`#client-lightbox-download`).
@@ -114,6 +123,21 @@ V1
 - Client Public Gallery Share Modal: `src/app/gallery/[publicId]/ClientGallery.tsx`
   - Header Share Button (`#client-share-button`): Opens an elegant sharing dialog.
   - Allows clients and guests to copy link, share via WhatsApp, or display the QR code for on-screen mobile scanning.
+
+## Verification Results (2026-10-27 — Production Release & R2 Upload Stabilization)
+- Commits:
+  - `d874a6b`: `fix: reuse Prisma client in production`
+  - `3af3608`: `fix: resolve R2 presigned upload signature mismatch`
+  - `81171e2` & `172e42a`: `test: add temporary authenticated R2 storage diagnostic` & `test: verify production R2 account configuration`
+  - `e6b270b`: `chore: remove temporary R2 diagnostic`
+- Live Production Environment:
+  - Vercel Host: `https://gallery-peach-gamma-87.vercel.app` (Ready / `main`)
+  - Cloudflare R2: `gallery-originals-prod` (Asia-Pacific / APAC location hint)
+- Verification Milestones:
+  - SigV4 Signature Cleanliness: Confirmed `X-Amz-SignedHeaders=host` in production presigned URLs, eliminating browser upload 403 Forbidden errors.
+  - Serverless Database Connection Pooling: Verified global Prisma client reuse on Vercel without connection exhaustion.
+  - Live Diagnostic & Cleanup: Temporary server-side diagnostic validated write/delete permissions and account/bucket configuration, followed by 100% clean diagnostic code removal without residual test artifacts or regressions.
+  - Real Production Photo Upload: Tested and confirmed live end-to-end photo upload, processing, and display in Photographer Gallery.
 
 ## Verification Results (2026-10-17 — Gallery Sharing and QR Codes)
 - TypeScript: `npx tsc --noEmit` passed with 0 errors.
@@ -176,7 +200,7 @@ V1
 - `Event.id` = internal UUID
 - `Event.publicId` = public gallery identifier
 - R2 keys use internal UUIDs
-- Originals remain private in `gallery-storage-dev`
+- Originals remain private in `R2_BUCKET_NAME` (`gallery-storage-dev` in development, `gallery-originals-prod` in production)
 - Web/thumb assets are public CDN assets in `gallery-public`
 - Every server operation validates authentication + resource ownership
 - V1 retry means restart failed uploads, not byte-level resumable uploads
