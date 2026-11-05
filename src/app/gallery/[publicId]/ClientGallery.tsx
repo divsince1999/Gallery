@@ -101,8 +101,7 @@ export default function ClientGallery({
     }
   };
 
-  const baseUrl = process.env.NEXT_PUBLIC_R2_PUBLIC_URL || "";
-  const studioName = brandKit?.studioName || "Studio Gallery";
+    const studioName = brandKit?.studioName || "Studio Gallery";
   const primaryColor = brandKit?.primaryColor || "#1e293b";
 
   const selectedIndex = selectedPhoto
@@ -228,7 +227,7 @@ export default function ClientGallery({
                 {photo.thumbKey ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
-                    src={`${baseUrl}/${photo.thumbKey}`}
+                    src={`/api/gallery/${publicId}/photos/${photo.id}/view?type=thumb`}
                     alt={photo.fileName}
                     className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
                     loading="lazy"
@@ -328,7 +327,7 @@ export default function ClientGallery({
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   id="client-lightbox-image"
-                  src={`${baseUrl}/${selectedPhoto.webKey}`}
+                  src={`/api/gallery/${publicId}/photos/${selectedPhoto.id}/view?type=web`}
                   alt={selectedPhoto.fileName}
                   className="max-w-full max-h-full object-contain drop-shadow-2xl"
                 />

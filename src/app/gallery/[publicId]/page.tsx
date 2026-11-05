@@ -23,9 +23,11 @@ export async function generateMetadata({
     select: {
       name: true,
       status: true,
+      isBlocked: true,
       expiryDate: true,
       photographer: {
         select: {
+          status: true,
           brandKit: {
             select: {
               studioName: true,
@@ -36,7 +38,13 @@ export async function generateMetadata({
     },
   });
 
-  if (!event || event.status !== "PUBLISHED") {
+  // Security gate: reject non-existent, unpublished, blocked, or suspended events
+  if (
+    !event ||
+    event.status !== "PUBLISHED" ||
+    event.isBlocked ||
+    event.photographer?.status !== "ACTIVE"
+  ) {
     return { title: "Gallery Not Found" };
   }
 
@@ -96,7 +104,17 @@ export default async function PublicGalleryPage({
     notFound();
   }
 
-  // Guard 3: Expired event
+  // Guard 3: Administratively blocked event (Independent of DRAFT/PUBLISHED status)
+  if (event.isBlocked) {
+    notFound();
+  }
+
+  // Guard 4: Suspended photographer account
+  if (event.photographer.status !== "ACTIVE") {
+    notFound();
+  }
+
+  // Guard 5: Expired event
   if (event.expiryDate && new Date() > new Date(event.expiryDate)) {
     notFound();
   }

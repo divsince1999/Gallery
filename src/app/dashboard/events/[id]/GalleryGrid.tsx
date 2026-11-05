@@ -14,7 +14,7 @@ type GalleryPhoto = {
   fileName: string;
 };
 
-export default function GalleryGrid({ photos }: { photos: GalleryPhoto[] }) {
+export default function GalleryGrid({ photos, eventId }: { photos: GalleryPhoto[]; eventId: string }) {
   const [selectedPhoto, setSelectedPhoto] = useState<GalleryPhoto | null>(null);
 
   const readyPhotos = photos.filter((p) => p.status === "READY");
@@ -26,8 +26,7 @@ export default function GalleryGrid({ photos }: { photos: GalleryPhoto[] }) {
   const pendingCount = photos.filter((p) => p.status === "PENDING").length;
 
   const hasNonReady = uploadedCount > 0 || processingCount > 0 || failedCount > 0 || pendingCount > 0;
-  const baseUrl = process.env.NEXT_PUBLIC_R2_PUBLIC_URL || "";
-
+  
   const selectedIndex = selectedPhoto
     ? readyPhotos.findIndex((p) => p.id === selectedPhoto.id)
     : -1;
@@ -114,7 +113,7 @@ export default function GalleryGrid({ photos }: { photos: GalleryPhoto[] }) {
               {photo.thumbKey ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
-                  src={`${baseUrl}/${photo.thumbKey}`}
+                  src={`/api/events/${eventId}/photos/${photo.id}/view?type=thumb`}
                   alt={photo.fileName}
                   className="w-full h-full object-cover"
                   loading="lazy"
@@ -181,7 +180,7 @@ export default function GalleryGrid({ photos }: { photos: GalleryPhoto[] }) {
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   id="lightbox-image"
-                  src={`${baseUrl}/${selectedPhoto.webKey}`}
+                  src={`/api/events/${eventId}/photos/${selectedPhoto.id}/view?type=web`}
                   alt={selectedPhoto.fileName}
                   className="max-w-full max-h-full object-contain"
                 />
