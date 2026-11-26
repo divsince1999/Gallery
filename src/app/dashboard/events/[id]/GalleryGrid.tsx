@@ -2,7 +2,7 @@
 
 import { useState, useCallback, useEffect } from "react";
 import { Dialog, DialogBackdrop, DialogPanel } from "@headlessui/react";
-import { X, AlertCircle, Clock, Loader2, Image as ImageIcon, ChevronLeft, ChevronRight } from "lucide-react";
+import { X, Image as ImageIcon, ChevronLeft, ChevronRight } from "lucide-react";
 
 type GalleryPhoto = {
   id: string;
@@ -16,16 +16,10 @@ type GalleryPhoto = {
 
 export default function GalleryGrid({ photos, eventId }: { photos: GalleryPhoto[]; eventId: string }) {
   const [selectedPhoto, setSelectedPhoto] = useState<GalleryPhoto | null>(null);
+  const [visibleCount, setVisibleCount] = useState(120);
 
   const readyPhotos = photos.filter((p) => p.status === "READY");
   
-  // Aggregate stats for non-ready photos
-  const uploadedCount = photos.filter((p) => p.status === "UPLOADED").length;
-  const processingCount = photos.filter((p) => p.status === "PROCESSING").length;
-  const failedCount = photos.filter((p) => p.status === "FAILED").length;
-  const pendingCount = photos.filter((p) => p.status === "PENDING").length;
-
-  const hasNonReady = uploadedCount > 0 || processingCount > 0 || failedCount > 0 || pendingCount > 0;
   
   const selectedIndex = selectedPhoto
     ? readyPhotos.findIndex((p) => p.id === selectedPhoto.id)
@@ -57,53 +51,18 @@ export default function GalleryGrid({ photos, eventId }: { photos: GalleryPhoto[
 
   return (
     <div className="space-y-6">
-      {/* Status Summary for Non-Ready Photos */}
-      {hasNonReady && (
-        <div className="bg-white p-4 rounded-lg shadow-sm border border-gray-200 flex flex-wrap gap-4">
-          <div className="flex items-center text-sm text-gray-700">
-            <span className="font-semibold mr-2">Queue Status:</span>
-          </div>
-          {pendingCount > 0 && (
-             <div className="flex items-center text-sm text-gray-600 bg-gray-100 px-3 py-1 rounded-full">
-               <Clock className="w-4 h-4 mr-1.5" />
-               {pendingCount} Pending
-             </div>
-          )}
-          {uploadedCount > 0 && (
-             <div className="flex items-center text-sm text-blue-600 bg-blue-50 px-3 py-1 rounded-full border border-blue-100">
-               <Clock className="w-4 h-4 mr-1.5" />
-               {uploadedCount} Uploaded
-             </div>
-          )}
-          {processingCount > 0 && (
-            <div className="flex items-center text-sm text-amber-600 bg-amber-50 px-3 py-1 rounded-full border border-amber-100">
-              <Loader2 className="w-4 h-4 mr-1.5 animate-spin" />
-              {processingCount} Processing
-            </div>
-          )}
-          {failedCount > 0 && (
-            <div className="flex items-center text-red-600 bg-red-50 px-3 py-1 rounded-full border border-red-100">
-              <AlertCircle className="w-4 h-4 mr-1.5" />
-              {failedCount} Failed
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Main Gallery Grid */}
       {readyPhotos.length === 0 ? (
         <div className="bg-white border-2 border-dashed border-gray-300 rounded-lg p-12 text-center">
           <ImageIcon className="mx-auto h-12 w-12 text-gray-400" />
           <h3 className="mt-2 text-sm font-semibold text-gray-900">No ready photos</h3>
           <p className="mt-1 text-sm text-gray-500">
-            {photos.length > 0 
-              ? "Photos are currently processing and will appear here when ready."
-              : "Upload photos to this event to see them in the gallery."}
+            READY photos appear here after server processing. Check processing status above for uploads, queued, failed or interrupted photos.
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-          {readyPhotos.map((photo, idx) => (
+          {readyPhotos.slice(0, visibleCount).map((photo, idx) => (
             <div
               key={photo.id}
               id={`photo-tile-${idx}`}
@@ -128,6 +87,10 @@ export default function GalleryGrid({ photos, eventId }: { photos: GalleryPhoto[
           ))}
         </div>
       )}
+
+      {readyPhotos.length > visibleCount && <button type="button" onClick={() => setVisibleCount((count) => count + 120)} className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
+        Show more READY photos ({Math.min(visibleCount, readyPhotos.length)} of {readyPhotos.length} shown)
+      </button>}
 
       {/* Full Screen Photo Viewer Modal */}
       <Dialog open={!!selectedPhoto} onClose={() => setSelectedPhoto(null)} className="relative z-50">

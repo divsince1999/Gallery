@@ -2,6 +2,29 @@
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const { randomUUID } = require("node:crypto");
+
+// Fail closed before constructing clients or importing production modules. This
+// file performs real writes; it is intentionally NOT part of offline validation.
+if (process.env.GALLERY_RUN_DEV_DB_TESTS !== "1") {
+  console.log("SKIPPED: worker integration tests require explicit isolated-development opt-in.");
+  process.exit(0);
+}
+function assertDevelopmentTarget(value) {
+  try {
+    const url = new URL(value);
+    assert.ok(["postgres:", "postgresql:"].includes(url.protocol));
+    assert.equal(url.hostname, "aws-0-ap-northeast-2.pooler.supabase.com");
+    assert.equal(decodeURIComponent(url.username), "postgres.ctakeggqzevyvnijwayy");
+    assert.ok(["5432", "6543"].includes(url.port));
+    assert.equal(url.pathname, "/postgres");
+    assert.ok(!url.searchParams.has("host") && !url.searchParams.has("port"));
+  } catch {
+    throw new Error("Refusing integration tests: isolated development database target not verified");
+  }
+}
+assertDevelopmentTarget(process.env.DATABASE_URL);
+if (process.env.DIRECT_URL) assertDevelopmentTarget(process.env.DIRECT_URL);
 const { PrismaClient } = require("@prisma/client");
 
 // Separate database connection pools to guarantee real concurrent database sessions
@@ -17,11 +40,16 @@ const {
   renewProcessingLease,
   finalizePhotoProcessing,
   markProcessingFailed,
+  retryExhaustedPhoto,
 } = jiti("../src/lib/processing");
+const { reconcileEventCounters } = jiti("../src/lib/event-counters");
+const { findProcessingCandidate } = jiti("../src/lib/processing-worker");
 
 const TEST_RUN_ID = `worker_test_${Date.now()}`;
 const EMAIL_ACTIVE = `${TEST_RUN_ID}_active@test.internal`;
 const EMAIL_SUSPENDED = `${TEST_RUN_ID}_suspended@test.internal`;
+const TEST_OWNER_IDS = [randomUUID(), randomUUID()];
+console.log("Disposable worker-test photographer IDs:", TEST_OWNER_IDS.join(", "));
 
 const DUMMY_FINALIZATION_DATA = {
   webKey: "events/web/dummy.webp",
@@ -42,6 +70,7 @@ describe("Phase 2A Production Worker Functions & Concurrency Enforcement Tests",
   before(async () => {
     activePhotographer = await worker1Db.photographer.create({
       data: {
+        id: TEST_OWNER_IDS[0],
         email: EMAIL_ACTIVE,
         passwordHash: "hash_test_placeholder",
         name: "Active Photographer",
@@ -52,6 +81,7 @@ describe("Phase 2A Production Worker Functions & Concurrency Enforcement Tests",
 
     suspendedPhotographer = await worker1Db.photographer.create({
       data: {
+        id: TEST_OWNER_IDS[1],
         email: EMAIL_SUSPENDED,
         passwordHash: "hash_test_placeholder",
         name: "Suspended Photographer",
@@ -92,14 +122,17 @@ describe("Phase 2A Production Worker Functions & Concurrency Enforcement Tests",
   after(async () => {
     try {
       await worker1Db.photo.deleteMany({
-        where: { event: { photographerId: { in: [activePhotographer.id, suspendedPhotographer.id] } } },
+        where: { event: { photographerId: { in: TEST_OWNER_IDS } } },
       });
       await worker1Db.event.deleteMany({
-        where: { photographerId: { in: [activePhotographer.id, suspendedPhotographer.id] } },
+        where: { photographerId: { in: TEST_OWNER_IDS } },
       });
       await worker1Db.photographer.deleteMany({
-        where: { id: { in: [activePhotographer.id, suspendedPhotographer.id] } },
+        where: { id: { in: TEST_OWNER_IDS } },
       });
+      assert.equal(await worker1Db.photographer.count({ where: { id: { in: TEST_OWNER_IDS } } }), 0);
+      assert.equal(await worker1Db.event.count({ where: { photographerId: { in: TEST_OWNER_IDS } } }), 0);
+      console.log("Cleanup verified: zero test-owned photographers/events remain (photos deleted first).");
     } finally {
       await Promise.all([worker1Db.$disconnect(), worker2Db.$disconnect()]);
     }
@@ -531,13 +564,14 @@ describe("Phase 2A Production Worker Functions & Concurrency Enforcement Tests",
 
     const claimResult = await claimPhotoProcessing(photo.id, activePhotographer.id, worker1Db);
     assert.equal(claimResult.claimed, false);
-    assert.equal(claimResult.reason, "Photo not in a claimable state or attempts exhausted");
+    assert.equal(claimResult.code, "terminal-sweep");
+    assert.equal(claimResult.reason, "Expired cycle-boundary lease swept");
 
     const photoDb = await worker1Db.photo.findUnique({ where: { id: photo.id } });
     assert.equal(photoDb.status, "FAILED", "Photo must be terminally transitioned to FAILED");
     assert.equal(photoDb.processingAttempts, 3);
     assert.equal(photoDb.processingLeaseExpiresAt, null, "Lease expiration cleared");
-    assert.equal(photoDb.processingError, "Processing lease expired after maximum attempts (3)");
+    assert.equal(photoDb.processingError, "Processing lease expired after retry cycle (3 attempts)");
 
     const eventDb = await worker1Db.event.findUnique({ where: { id: normalEvent.id } });
     assert.equal(eventDb.photoCount, 0);
@@ -744,4 +778,147 @@ describe("Phase 2A Production Worker Functions & Concurrency Enforcement Tests",
 
     await worker1Db.photo.delete({ where: { id: photo.id } });
   });
+  // All scenarios 1-14 above retain their behavioral assertions. Additional V1
+  // scenarios exercise the same production helpers against disposable dev rows.
+  async function fixture(data = {}) {
+    return worker1Db.photo.create({ data: { eventId: normalEvent.id, fileName: `${randomUUID()}.jpg`,
+      fileSize: 1024n, mimeType: "image/jpeg", originalKey: "offline-integration-placeholder",
+      status: "UPLOADED", ...data } });
+  }
+  async function reconcile() {
+    return worker1Db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Event" WHERE "id" = ${normalEvent.id} FOR UPDATE`;
+      return reconcileEventCounters(normalEvent.id, tx);
+    });
+  }
+
+  it("Scenario 15: three concurrent photos on one event yield exactly two live leases", async () => {
+    const photos = await Promise.all([fixture(), fixture(), fixture()]);
+    try {
+      const results = await Promise.all(photos.map((photo, index) =>
+        claimPhotoProcessing(photo.id, activePhotographer.id, index % 2 ? worker2Db : worker1Db)));
+      assert.equal(results.filter((r) => r.claimed).length, 2);
+      assert.equal(results.filter((r) => r.code === "concurrency-limit").length, 1);
+      const rows = await worker1Db.photo.findMany({ where: { id: { in: photos.map((p) => p.id) } } });
+      assert.equal(rows.reduce((sum, p) => sum + p.processingAttempts, 0), 2);
+      assert.equal(rows.filter((p) => p.processingLeaseExpiresAt > new Date()).length, 2);
+      assert.equal(await findProcessingCandidate(normalEvent.id, worker1Db), null);
+    } finally { await worker1Db.photo.deleteMany({ where: { id: { in: photos.map((p) => p.id) } } }); }
+  });
+
+  it("Scenario 16: expired attempt 4 -> 5; expired attempt 6 -> exhausted FAILED with no increment", async () => {
+    for (const attempt of [4, 6]) {
+      const photo = await fixture({ status: "PROCESSING", processingAttempts: attempt, processingLeaseExpiresAt: new Date(Date.now() - 5000) });
+      try {
+        assert.equal((await findProcessingCandidate(normalEvent.id, worker1Db)).id, photo.id);
+        const result = await claimPhotoProcessing(photo.id, activePhotographer.id, worker1Db);
+        const row = await worker1Db.photo.findUnique({ where: { id: photo.id } });
+        assert.equal(result.claimed, attempt === 4);
+        assert.equal(row.processingAttempts, attempt === 4 ? 5 : 6);
+        assert.equal(row.status, attempt === 4 ? "PROCESSING" : "FAILED");
+        if (attempt === 6) { assert.equal(result.code, "terminal-sweep"); assert.equal(row.processingLeaseExpiresAt, null); }
+      } finally { await worker1Db.photo.delete({ where: { id: photo.id } }); }
+    }
+  });
+
+  it("Scenario 17: exhausted cycles require explicit retry, preserving tokens/keys; next claim is token 4", async () => {
+    const photo = await fixture({ status: "FAILED", processingAttempts: 3, webKey: "old_a3", thumbKey: "old_thumb_a3", processingError: "previous failure" });
+    try {
+      assert.equal(await findProcessingCandidate(normalEvent.id, worker1Db), null);
+      assert.equal((await claimPhotoProcessing(photo.id, activePhotographer.id, worker1Db)).claimed, false);
+      assert.equal((await retryExhaustedPhoto(photo.id, activePhotographer.id, worker1Db)).retried, true);
+      const row = await worker1Db.photo.findUnique({ where: { id: photo.id } });
+      assert.equal(row.status, "UPLOADED"); assert.equal(row.processingAttempts, 3);
+      assert.equal(row.webKey, "old_a3"); assert.equal(row.thumbKey, "old_thumb_a3");
+      assert.equal(row.originalKey, photo.originalKey); assert.equal(row.processingError, null); assert.equal(row.processingLeaseExpiresAt, null);
+      assert.equal((await claimPhotoProcessing(photo.id, activePhotographer.id, worker1Db)).context.claimedAttempt, 4);
+    } finally { await worker1Db.photo.delete({ where: { id: photo.id } }); }
+  });
+
+  it("Scenario 18: manual retry rejects READY, PROCESSING, mid-cycle FAILED, other-owner and restricted events", async () => {
+    for (const [status, attempts] of [["READY", 3], ["PROCESSING", 3], ["FAILED", 4], ["UPLOADED", 3]]) {
+      const photo = await fixture({ status, processingAttempts: attempts });
+      try {
+        assert.equal((await retryExhaustedPhoto(photo.id, activePhotographer.id, worker1Db)).retried, false);
+        assert.equal((await worker1Db.photo.findUnique({ where: { id: photo.id } })).status, status);
+      } finally { await worker1Db.photo.delete({ where: { id: photo.id } }); }
+    }
+    const photo = await fixture({ status: "FAILED", processingAttempts: 6 });
+    try {
+      await assert.rejects(retryExhaustedPhoto(photo.id, suspendedPhotographer.id, worker1Db), /suspended|ownership/);
+      await worker1Db.event.update({ where: { id: normalEvent.id }, data: { isBlocked: true } });
+      await assert.rejects(retryExhaustedPhoto(photo.id, activePhotographer.id, worker1Db), /blocked/);
+      await worker1Db.event.update({ where: { id: normalEvent.id }, data: { isBlocked: false } });
+      await worker1Db.photographer.update({ where: { id: activePhotographer.id }, data: { status: "SUSPENDED" } });
+      await assert.rejects(retryExhaustedPhoto(photo.id, activePhotographer.id, worker1Db), /suspended/);
+      assert.equal((await worker1Db.photo.findUnique({ where: { id: photo.id } })).processingAttempts, 6);
+    } finally {
+      await worker1Db.event.update({ where: { id: normalEvent.id }, data: { isBlocked: false } });
+      await worker1Db.photographer.update({ where: { id: activePhotographer.id }, data: { status: "ACTIVE" } });
+      await worker1Db.photo.delete({ where: { id: photo.id } });
+    }
+  });
+
+  it("Scenario 19: discovery and authoritative claim agree on both FAILED backoff windows", async () => {
+    for (const [attempt, seconds] of [[1, 15], [2, 60], [4, 15], [5, 60]]) {
+      const photo = await fixture({ status: "FAILED", processingAttempts: attempt });
+      try {
+        assert.equal(await findProcessingCandidate(normalEvent.id, worker1Db), null);
+        assert.equal((await claimPhotoProcessing(photo.id, activePhotographer.id, worker1Db)).claimed, false);
+        await worker1Db.photo.update({ where: { id: photo.id }, data: { updatedAt: new Date(Date.now() - (seconds + 2) * 1000) } });
+        assert.equal((await findProcessingCandidate(normalEvent.id, worker1Db)).id, photo.id);
+        assert.equal((await claimPhotoProcessing(photo.id, activePhotographer.id, worker1Db)).context.claimedAttempt, attempt + 1);
+      } finally { await worker1Db.photo.delete({ where: { id: photo.id } }); }
+    }
+  });
+
+  it("Scenario 20: stale token cannot renew after the next worker owns attempt 5", async () => {
+    const photo = await fixture({ status: "PROCESSING", processingAttempts: 4, processingLeaseExpiresAt: new Date(Date.now() - 5000) });
+    try {
+      const stale = { photoId: photo.id, eventId: normalEvent.id, photographerId: activePhotographer.id, claimedAttempt: 4 };
+      const result = await claimPhotoProcessing(photo.id, activePhotographer.id, worker2Db);
+      assert.equal(result.context.claimedAttempt, 5);
+      assert.equal(await renewProcessingLease(stale, worker1Db), false);
+      assert.equal(await finalizePhotoProcessing(stale, DUMMY_FINALIZATION_DATA, worker1Db), false);
+      assert.equal(await markProcessingFailed(stale, "stale", worker1Db), 0);
+      assert.equal((await worker1Db.photo.findUnique({ where: { id: photo.id } })).processingAttempts, 5);
+    } finally { await worker1Db.photo.delete({ where: { id: photo.id } }); }
+  });
+
+  it("Scenario 21: reconciliation repairs wrong counters, excludes non-READY, handles nulls and empty events", async () => {
+    const rows = await Promise.all([
+      fixture({ status: "READY", originalSizeBytes: 100n, webSizeBytes: 20n, thumbSizeBytes: 5n }),
+      fixture({ status: "READY", originalSizeBytes: null, webSizeBytes: 7n, thumbSizeBytes: null }),
+      fixture({ status: "FAILED", originalSizeBytes: 999n, processingAttempts: 3 }),
+    ]);
+    try {
+      await worker1Db.event.update({ where: { id: normalEvent.id }, data: { photoCount: 500, storageBytes: 999999n } });
+      const first = await reconcile();
+      assert.equal(first.photoCount, 2); assert.equal(first.storageBytes, 132n);
+      const again = await reconcile(); assert.deepEqual(again, first);
+    } finally { await worker1Db.photo.deleteMany({ where: { id: { in: rows.map((p) => p.id) } } }); }
+    const empty = await reconcile(); assert.equal(empty.photoCount, 0); assert.equal(empty.storageBytes, 0n);
+  });
+
+  it("Scenario 22: accepted finalization repairs drift atomically; repeated stale finalization cannot change counters", async () => {
+    const photo = await fixture();
+    try {
+      const claim = await claimPhotoProcessing(photo.id, activePhotographer.id, worker1Db);
+      assert.equal(claim.claimed, true);
+      await worker1Db.event.update({ where: { id: normalEvent.id }, data: { photoCount: 100, storageBytes: 999999n } });
+      assert.equal(await finalizePhotoProcessing(claim.context, DUMMY_FINALIZATION_DATA, worker1Db), true);
+      const finalized = await worker1Db.photo.findUnique({ where: { id: photo.id } });
+      assert.equal(finalized.status, "READY"); assert.equal(finalized.processingAttempts, 1);
+      assert.equal(finalized.processingLeaseExpiresAt, null);
+      const event = await worker1Db.event.findUnique({ where: { id: normalEvent.id } });
+      assert.equal(event.photoCount, 1); assert.equal(event.storageBytes, 7500n);
+      assert.equal(await finalizePhotoProcessing(claim.context, DUMMY_FINALIZATION_DATA, worker2Db), false);
+      const unchanged = await worker1Db.event.findUnique({ where: { id: normalEvent.id } });
+      assert.equal(unchanged.photoCount, 1); assert.equal(unchanged.storageBytes, 7500n);
+    } finally {
+      await worker1Db.photo.delete({ where: { id: photo.id } });
+      await reconcile();
+    }
+  });
+
 });

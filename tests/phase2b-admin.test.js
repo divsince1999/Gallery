@@ -68,6 +68,7 @@ const EMAIL_ADMIN_2 = `${TEST_RUN_ID}_admin2@studio.internal`;
 const EMAIL_PHOTOGRAPHER_A = `${TEST_RUN_ID}_photo_a@studio.internal`;
 const EMAIL_PHOTOGRAPHER_B = `${TEST_RUN_ID}_photo_b@studio.internal`;
 const EMAIL_PROVISION_TEST = `${TEST_RUN_ID}_provision@studio.internal`;
+const TEST_OWNER_IDS = Array.from({ length: 5 }, () => require("node:crypto").randomUUID());
 
 describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
   let admin1;
@@ -83,6 +84,7 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
     // 1. Create Active Admin 1
     admin1 = await db1.photographer.create({
       data: {
+        id: TEST_OWNER_IDS[0],
         email: EMAIL_ADMIN_1,
         passwordHash: "hash_test_placeholder",
         name: "Admin One",
@@ -94,6 +96,7 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
     // 2. Create Active Admin 2
     admin2 = await db1.photographer.create({
       data: {
+        id: TEST_OWNER_IDS[1],
         email: EMAIL_ADMIN_2,
         passwordHash: "hash_test_placeholder",
         name: "Admin Two",
@@ -105,6 +108,7 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
     // 3. Create Active Photographer A
     photographerA = await db1.photographer.create({
       data: {
+        id: TEST_OWNER_IDS[2],
         email: EMAIL_PHOTOGRAPHER_A,
         passwordHash: "hash_test_placeholder",
         name: "Photographer Alpha",
@@ -116,6 +120,7 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
     // 4. Create Active Photographer B
     photographerB = await db1.photographer.create({
       data: {
+        id: TEST_OWNER_IDS[3],
         email: EMAIL_PHOTOGRAPHER_B,
         passwordHash: "hash_test_placeholder",
         name: "Photographer Beta",
@@ -127,6 +132,7 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
     // 5. Create Candidate for CLI provisioning
     provisionPhotographer = await db1.photographer.create({
       data: {
+        id: TEST_OWNER_IDS[4],
         email: EMAIL_PROVISION_TEST,
         passwordHash: "hash_test_placeholder",
         name: "Provision Candidate",
@@ -194,36 +200,17 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
 
   after(async () => {
     try {
-      // Clean up Photos
-      await db1.$executeRaw`
-        DELETE FROM "Photo"
-        WHERE "eventId" IN (${eventA1.id}, ${eventA2.id}, ${eventB1.id})
-      `;
-
-      // Clean up Events
-      await db1.$executeRaw`
-        DELETE FROM "Event"
-        WHERE "photographerId" IN (${photographerA.id}, ${photographerB.id})
-      `;
-
-      // Clean up AuditLogs created during test (bypassing Prisma immutability extension with raw SQL)
-      await db1.$executeRaw`
-        DELETE FROM "AuditLog"
-        WHERE "actorEmail" LIKE ${`%${TEST_RUN_ID}%`}
-           OR "actorId" IN (${admin1.id}, ${admin2.id}, ${photographerA.id}, 'SYSTEM_CLI_BOOTSTRAP')
-           OR "targetId" IN (${photographerA.id}, ${photographerB.id}, ${admin1.id}, ${admin2.id}, ${provisionPhotographer.id}, ${eventA1.id}, ${eventA2.id}, ${eventB1.id})
-      `;
-
-      // Clean up Photographers
-      await db1.$executeRaw`
-        DELETE FROM "Photographer"
-        WHERE "id" IN (${admin1.id}, ${admin2.id}, ${photographerA.id}, ${photographerB.id}, ${provisionPhotographer.id})
-      `;
-    } catch (err) {
-      console.error("[TestCleanupError]", err);
+      const events = await db1.event.findMany({ where: { photographerId: { in: TEST_OWNER_IDS } }, select: { id: true } });
+      const targets = [...TEST_OWNER_IDS, ...events.map((event) => event.id)];
+      await db1.photo.deleteMany({ where: { event: { photographerId: { in: TEST_OWNER_IDS } } } });
+      await db1.event.deleteMany({ where: { photographerId: { in: TEST_OWNER_IDS } } });
+      // Base-client fixture teardown only. Never delete other SYSTEM_CLI_BOOTSTRAP history.
+      await db1.auditLog.deleteMany({ where: { OR: [{ actorId: { in: TEST_OWNER_IDS } }, { targetId: { in: targets } }] } });
+      await db1.photographer.deleteMany({ where: { id: { in: TEST_OWNER_IDS } } });
+      assert.equal(await db1.photographer.count({ where: { id: { in: TEST_OWNER_IDS } } }), 0);
+      console.log("Admin suite cleanup verified for pre-generated test-owned IDs.");
     } finally {
-      await db1.$disconnect();
-      await db2.$disconnect();
+      await Promise.all([db1.$disconnect(), db2.$disconnect(), extendedPrisma.$disconnect()]);
     }
   });
 
@@ -792,7 +779,13 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
   // SECTION D: Production-Function Worker Cleanup & Key Ownership (Scenarios 14-17)
   // =========================================================================
 
-  it("Scenario 14: Event blocked after lease renewal triggers finalization rejection & attempt-specific cleanup", async () => {
+  it("Scenario 14: Event blocked after lease renewal triggers finalization rejection & attempt-specific cleanup", async (t) => {
+    const deletedKeys = [];
+    t.mock.method(S3Client.prototype, "send", async (command) => {
+      assert.ok(command instanceof DeleteObjectCommand);
+      deletedKeys.push(command.input.Key);
+      return {};
+    });
     // 1. Create a Photo in UPLOADED status
     const photoId = `photo_${Date.now()}_sc14`;
     await db1.photo.create({
@@ -860,9 +853,10 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
 
     // 9. Execute cleanupAttemptDerivatives and verify it targets attempt-specific keys
     const cleanupResult = await cleanupAttemptDerivatives(context, webKey, thumbKey);
-    // Even if objects didn't exist in live R2, R2 DeleteObject returns fulfilled/204
+    // No storage access: verify the actual deletion commands and successful results.
     assert.equal(cleanupResult.webDeleted, true);
     assert.equal(cleanupResult.thumbDeleted, true);
+    assert.deepEqual(deletedKeys, [webKey, thumbKey]);
 
     // Restore event A1
     await unblockEvent(
@@ -876,7 +870,13 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
     await db1.$executeRaw`DELETE FROM "Photo" WHERE "id" = ${photoId}`;
   });
 
-  it("Scenario 15: Stale Worker A cleanup cannot delete Worker B's valid files (Key Ownership Isolation)", async () => {
+  it("Scenario 15: Stale Worker A cleanup cannot delete Worker B's valid files (Key Ownership Isolation)", async (t) => {
+    const deletedKeys = [];
+    t.mock.method(S3Client.prototype, "send", async (command) => {
+      assert.ok(command instanceof DeleteObjectCommand);
+      deletedKeys.push(command.input.Key);
+      return {};
+    });
     // 1. Create a Photo in UPLOADED status
     const photoId = `photo_${Date.now()}_sc15`;
     await db1.photo.create({
@@ -956,6 +956,9 @@ describe("Phase 2B Internal Admin Panel & Security Verification Tests", () => {
     // 7. Stale Worker A invokes cleanup for attempt 1
     const cleanupA = await cleanupAttemptDerivatives(claimA.context, workerA_WebKey, workerA_ThumbKey);
     assert.equal(cleanupA.webDeleted, true);
+    assert.equal(cleanupA.thumbDeleted, true);
+    assert.deepEqual(deletedKeys, [workerA_WebKey, workerA_ThumbKey]);
+    assert.ok(!deletedKeys.includes(workerB_WebKey) && !deletedKeys.includes(workerB_ThumbKey));
 
     // 8. Assert: Key ownership isolation guarantees Worker B's keys are distinct and uncorrupted
     assert.notEqual(workerA_WebKey, workerB_WebKey);

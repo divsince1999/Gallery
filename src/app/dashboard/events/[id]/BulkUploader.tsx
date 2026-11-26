@@ -4,6 +4,7 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import { useDropzone } from "react-dropzone";
 import { generateUploadUrl, verifyUpload } from "./actions";
 import { UploadCloud, XCircle, CheckCircle, AlertCircle, RefreshCw, Loader2, Image as ImageIcon } from "lucide-react";
+import { safeProcessingError } from "@/lib/processing-status";
 
 type UploadState = "QUEUED" | "UPLOADING" | "VERIFYING" | "UPLOADED" | "FAILED" | "DUPLICATE/SKIPPED";
 
@@ -72,6 +73,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
           progress: 100, 
           bytesUploaded: qf.file.size 
         });
+        window.dispatchEvent(new CustomEvent("photo-uploaded", { detail: { eventId } }));
         return;
       }
 
@@ -81,6 +83,8 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
 
       const { url, photoId } = res;
       updateFile(qf.id, { status: "UPLOADING", photoId });
+      // The database now contains PENDING even while the original is transferring.
+      window.dispatchEvent(new CustomEvent("photo-upload-started", { detail: { eventId } }));
 
       // 2. XHR Upload for precise progress
       await new Promise<void>((resolve, reject) => {
@@ -121,10 +125,9 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
       }
       
     } catch (error) {
-      console.error(`Upload error for ${qf.file.name}:`, error);
       updateFile(qf.id, { 
         status: "FAILED", 
-        errorMessage: error instanceof Error ? error.message : "Upload failed" 
+        errorMessage: safeProcessingError(error, "Upload confirmation failed. Check processing status before retrying this file.")
       });
     }
   }, [eventId, updateFile]);
@@ -179,6 +182,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
     }
     
     filesRef.current = [...filesRef.current, ...newFiles];
+    if (newFiles.length) isUploadingRef.current = true;
     setFiles(filesRef.current);
 
     if (queueProcessorRef.current) clearTimeout(queueProcessorRef.current);
@@ -186,6 +190,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
   }, [processQueue]);
 
   const handleRetry = () => {
+    isUploadingRef.current = true;
     filesRef.current = filesRef.current.map(f => 
       f.status === "FAILED" ? { ...f, status: "QUEUED", progress: 0, bytesUploaded: 0, errorMessage: undefined } : f
     );
@@ -207,6 +212,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
   return (
     <div className="bg-white p-6 rounded-lg shadow border border-gray-200 mt-8">
       <h2 className="text-xl font-semibold mb-4 text-gray-900">Upload Photos (Bulk)</h2>
+      <p className="mb-4 text-sm text-gray-600">This uploads original files. Photo processing is tracked separately above; 100% transferred does not mean READY. Keep this page open while files are queued, uploading or verifying.</p>
       
       <div 
         {...getRootProps()} 
@@ -250,7 +256,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
                 className="mt-4 flex items-center text-sm text-white bg-red-600 hover:bg-red-700 px-4 py-2 rounded-md font-medium shadow-sm transition-colors"
               >
                 <RefreshCw className="w-4 h-4 mr-2" />
-                Retry {failedCount} Failed
+                Retry {failedCount} Failed Uploads
               </button>
             )}
           </div>
@@ -277,8 +283,8 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
                       </div>
                     )}
                     {f.status === "UPLOADED" && (
-                      <div className="flex items-center text-green-600 text-sm font-medium" title="Successfully uploaded">
-                        <CheckCircle className="w-5 h-5" />
+                      <div className="flex items-center gap-1 text-green-700 text-xs font-medium" title="Original uploaded and verified; processing is separate">
+                        <CheckCircle className="h-4 w-4 shrink-0" /> Original uploaded
                       </div>
                     )}
                     {f.status === "DUPLICATE/SKIPPED" && (

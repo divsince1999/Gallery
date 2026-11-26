@@ -6,6 +6,9 @@ import { r2Client, R2_BUCKET_NAME } from "@/lib/r2";
 import { PutObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { revalidatePath } from "next/cache";
+import { dispatchProcessingTick, processingLog } from "@/lib/processing-dispatch";
+import { retryExhaustedPhoto } from "@/lib/processing";
+import { PROCESSING_ID } from "@/lib/processing-policy";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
@@ -161,7 +164,7 @@ export async function verifyUpload(photoId: string) {
   }
 
   // Phase 3: Serialized State-Transition Transaction (Photographer -> Event -> Photo)
-  await prisma.$transaction(async (tx) => {
+  const changed = await prisma.$transaction(async (tx) => {
     // Level 1: Lock Photographer FOR UPDATE
     const [photographer] = await tx.$queryRaw<Array<{ status: string }>>`
       SELECT "status" FROM "Photographer" WHERE "id" = ${account.id} FOR UPDATE
@@ -185,11 +188,13 @@ export async function verifyUpload(photoId: string) {
     }
 
     // Level 3: Conditional transition PENDING -> UPLOADED
-    await tx.photo.updateMany({
+    const transition = await tx.photo.updateMany({
       where: { id: photoId, eventId: event.id, status: "PENDING" },
       data: { status: "UPLOADED" },
     });
+    return transition.count;
   });
+  if (changed > 0) await dispatchProcessingTick(photo.eventId);
 
   return { success: true };
 }
@@ -247,4 +252,21 @@ export async function togglePublishEvent(
   revalidatePath(`/gallery/${updatedEvent.publicId}`);
 
   return { success: true, status: updatedEvent.status };
+}
+
+export async function retryPhotoProcessing(photoId: string) {
+  try {
+    const account = await requireActivePhotographer();
+    if (!PROCESSING_ID.test(photoId)) throw new Error("Invalid photo ID");
+    const result = await retryExhaustedPhoto(photoId, account.id);
+    if (!result.retried) throw new Error("Only exhausted failed photos can be retried");
+    await dispatchProcessingTick(result.eventId);
+    revalidatePath(`/dashboard/events/${result.eventId}`);
+    return { success: true };
+  } catch (error) {
+    const safeMessages = ["Unauthorized", "Authentication required", "Account is suspended", "Invalid photo ID", "Photo not found", "Unauthorized event ownership", "Event is administratively blocked", "Only exhausted failed photos can be retried"];
+    if (error instanceof Error && safeMessages.includes(error.message)) throw new Error(error.message);
+    processingLog("manual-retry-failed");
+    throw new Error("Unable to request processing retry. Refresh status and try again.");
+  }
 }

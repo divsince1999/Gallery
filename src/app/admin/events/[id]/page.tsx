@@ -1,3 +1,5 @@
+import { reconcileEventCountersForRead } from "@/lib/event-counters";
+import { safeProcessingError } from "@/lib/processing-status";
 import { requireAdmin } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 import { parsePaginationParams } from "@/lib/pagination";
@@ -82,6 +84,10 @@ export default async function AdminEventDetailPage({
   if (!event) {
     notFound();
   }
+
+  const counters = await reconcileEventCountersForRead(id);
+  if (!counters) notFound();
+  Object.assign(event, counters);
 
   const totalPages = Math.ceil(totalPhotos / limit) || 1;
 
@@ -279,8 +285,8 @@ export default async function AdminEventDetailPage({
                     {photo.width && photo.height ? ` · ${photo.width}x${photo.height}` : ""}
                   </p>
                   {photo.processingError && (
-                    <p className="text-[10px] text-rose-600 mt-1 truncate" title={photo.processingError}>
-                      Err: {photo.processingError}
+                    <p className="text-[10px] text-rose-600 mt-1 truncate" title={safeProcessingError(photo.processingError)}>
+                      Err: {safeProcessingError(photo.processingError)}
                     </p>
                   )}
                 </div>

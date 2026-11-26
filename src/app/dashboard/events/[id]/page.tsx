@@ -1,3 +1,6 @@
+import { dispatchProcessingTick } from "@/lib/processing-dispatch";
+import { reconcileEventCountersForRead } from "@/lib/event-counters";
+import { safeProcessingError } from "@/lib/processing-status";
 import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 import { notFound } from "next/navigation";
@@ -29,6 +32,10 @@ export default async function EventDetailsPage({
           width: true,
           height: true,
           fileName: true,
+          processingAttempts: true,
+          processingLeaseExpiresAt: true,
+          processingError: true,
+          updatedAt: true,
         },
       },
     },
@@ -38,6 +45,15 @@ export default async function EventDetailsPage({
   if (!event || event.photographerId !== account.id) {
     notFound(); // Important: we return 404 to avoid leaking existence of other users' events
   }
+
+  const counters = await reconcileEventCountersForRead(id, account.id);
+  if (!counters) notFound();
+  Object.assign(event, counters);
+  if (!event.isBlocked) await dispatchProcessingTick(id);
+  // Request-scoped RSC data: auth above consumes request headers. A serialized
+  // observation time keeps initial client hydration deterministic at lease boundaries.
+  // eslint-disable-next-line react-hooks/purity
+  const initialObservedAt = Date.now();
 
   return (
     <div className="space-y-6">
@@ -132,6 +148,13 @@ export default async function EventDetailsPage({
         </div>
       </div>
       
+      <ProcessingDriver key={event.id} eventId={event.id} initialBlocked={event.isBlocked} initialObservedAt={initialObservedAt} initialPhotos={event.photos.map((photo) => ({
+        id: photo.id, fileName: photo.fileName, status: photo.status, processingAttempts: photo.processingAttempts,
+        processingError: photo.processingError ? safeProcessingError(photo.processingError, "The previous processing attempt did not finish successfully.") : null,
+        processingLeaseExpiresAt: photo.processingLeaseExpiresAt?.toISOString() ?? null,
+        updatedAt: photo.updatedAt.toISOString(),
+      }))} />
+
       {!event.isBlocked && (
         <>
           <div className="bg-blue-50 border-l-4 border-blue-400 p-4">
@@ -144,14 +167,14 @@ export default async function EventDetailsPage({
             </div>
           </div>
 
-          <ProcessingDriver eventId={event.id} />
           <BulkUploader eventId={event.id} />
         </>
       )}
 
       <div className="pt-8 border-t border-gray-200">
         <h2 className="text-2xl font-bold text-gray-900 mb-6">Photographer Gallery</h2>
-        <GalleryGrid photos={event.photos} eventId={id} />
+        <GalleryGrid photos={event.photos.map((photo) => ({ id: photo.id, fileName: photo.fileName, status: photo.status,
+          thumbKey: photo.thumbKey, webKey: photo.webKey, width: photo.width, height: photo.height }))} eventId={id} />
       </div>
     </div>
   );

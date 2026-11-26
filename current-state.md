@@ -1,6 +1,6 @@
 # Gallery — Current State
 
-_Last updated: 2026-10-29_
+_Last updated: 2026-11-25_
 
 ## Product
 White-label, ad-free photo gallery platform for Indian photographers.
@@ -18,6 +18,14 @@ V1
 - Gallery Sharing and QR Codes (copy link + WhatsApp share + dynamic QR code generator + download PNG + draft/expiry protection + client share modal) — IMPLEMENTED & VERIFIED
 - Production Deployment & R2 Upload Stabilization (Vercel Production + Cloudflare R2 `gallery-originals-prod` + SigV4 presigned upload fix + Prisma connection pool reuse) — VERIFIED & LIVE
 - Overall V1 Status: PRODUCTION READY & VERIFIED LIVE (Core V1 deployed, stabilized, and verified on Vercel at `https://gallery-peach-gamma-87.vercel.app`)
+
+### Local Processing Reliability V1 milestone — 25 November 2026
+
+The uncommitted local backend and photographer processing UI are implemented on `main`: server-side tick handoff/continuation, two-live-lease event cap, monotonic retry cycles, READY counter reconciliation, state-aware processing progress, individual exhausted-cycle retry, and supplementary browser recovery. The isolated Preview benchmark remains shelved; deployment preparation targets the normal `main` workflow.
+
+Fresh local validation: 74 offline processing tests, 69 Gate 2 checks, and 80 development-database integration tests passed, including all worker scenarios 1–22. TypeScript, scoped linting and the normal Turbopack build passed. Database targets were verified as Seoul before access; fixtures were scoped and cleaned. No production resources or real R2 objects were changed. CRON_SECRET is not configured locally. Vercel background handoff, live storage performance, memory and browser-closed end-to-end processing still require operator verification. No commit, push, deployment or environment modification was performed.
+
+See [implementation/runbook](docs/processing-reliability-v1-implementation.md) and [frontend verification/deployment checklist](docs/processing-reliability-v1-frontend-verification.md).
 
 ## Phase 1 Completed
 - Next.js + TypeScript + Tailwind

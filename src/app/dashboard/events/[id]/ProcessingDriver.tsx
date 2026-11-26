@@ -1,182 +1,194 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { AlertCircle, CheckCircle, Loader2, RefreshCw } from "lucide-react";
+import { retryPhotoProcessing } from "./actions";
+import { createProcessingPoller } from "@/lib/processing-poller";
+import { attemptDescription, photoProcessingState, processingDetail, processingSummary, PROCESSING_LABELS,
+  retryPermitted, safeProcessingError, type ProcessingPhoto, type ProcessingSnapshot } from "@/lib/processing-status";
 
-export default function ProcessingDriver({ eventId }: { eventId: string }) {
-  const [stats, setStats] = useState<{
-    pendingCount: number;
-    processingCount: number;
-    readyCount: number;
-    failedCount: number;
-  } | null>(null);
-  
-  const [backlog, setBacklog] = useState(0);
-  const [activeCount, setActiveCount] = useState(0);
+const PAGE_SIZE = 50;
 
-  const activeProcessingRef = useRef<Set<string>>(new Set());
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isPollingRef = useRef(false);
-  const needsRepollRef = useRef(false);
-  const abortControllerRef = useRef<AbortController | null>(null);
+export default function ProcessingDriver({ eventId, initialPhotos = [], initialBlocked = false, initialObservedAt }: {
+  eventId: string; initialPhotos?: ProcessingPhoto[]; initialBlocked?: boolean; initialObservedAt: number;
+}) {
+  const router = useRouter();
+  const [snapshot, setSnapshot] = useState<ProcessingSnapshot>(() => ({ photos: initialPhotos,
+    photosToProcess: [], restrictions: { blocked: initialBlocked, suspended: false } }));
+  const [statusError, setStatusError] = useState(false);
+  const [observedAt, setObservedAt] = useState(initialObservedAt);
+  const [filter, setFilter] = useState("all");
+  const [page, setPage] = useState(0);
+  const [pending, setPending] = useState<Set<string>>(new Set());
+  const [messages, setMessages] = useState<Record<string, { text: string; error: boolean; attempt: number }>>({});
+  const pendingRef = useRef(new Set<string>());
+  const acceptedRef = useRef(new Map<string, number>());
+  const mounted = useRef(false);
+  const poller = useRef<ReturnType<typeof createProcessingPoller> | null>(null);
+  const renderedReady = useRef(initialPhotos.filter((photo) => photo.status === "READY").length);
+  const now = observedAt;
+  const summary = processingSummary(snapshot.photos, now);
+  const restricted = snapshot.restrictions.blocked || snapshot.restrictions.suspended || snapshot.restrictions.unauthorized;
+  const rows = useMemo(() => snapshot.photos.filter((photo) => {
+    const state = photoProcessingState(photo, now);
+    return filter === "all" || (filter === "attention" ? ["exhausted", "expired", "invalid", "waiting", "retryable"].includes(state) : state !== "ready");
+  }), [snapshot.photos, filter, now]);
+  const lastPage = Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1);
+  const currentPage = Math.min(page, lastPage);
+  const visible = rows.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
+
+  useEffect(() => { renderedReady.current = initialPhotos.filter((photo) => photo.status === "READY").length; }, [initialPhotos]);
 
   useEffect(() => {
-    let isCancelled = false;
-
-    const schedulePoll = (delayMs: number) => {
-      if (isCancelled) return;
-      if (isPollingRef.current) {
-        needsRepollRef.current = true;
-        return;
-      }
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null;
-        poll();
-      }, delayMs);
+    mounted.current = true;
+    let lastRefresh = 0;
+    const observer = createProcessingPoller(eventId, {
+      onSnapshot(data) {
+        if (!mounted.current) return;
+        setSnapshot(data);
+        setObservedAt(Date.now());
+        setStatusError(false);
+        setMessages((current) => Object.fromEntries(Object.entries(current).filter(([id, message]) => {
+          const photo = data.photos.find((row) => row.id === id);
+          return photo && photo.status !== "READY" && !(photo.status === "FAILED" && photo.processingAttempts > message.attempt);
+        })));
+        for (const [id, attempt] of acceptedRef.current) {
+          const photo = data.photos.find((row) => row.id === id);
+          if (!photo || photo.status !== "FAILED" || photo.processingAttempts > attempt) acceptedRef.current.delete(id);
+        }
+        const counts = processingSummary(data.photos);
+        // Refresh actual READY tiles, throttled during large events; never infer readiness from upload completion.
+        const changed = counts.ready !== renderedReady.current;
+        const settled = counts.queued + counts.processing + counts.waiting + counts.retryable + counts.expired === 0;
+        if (changed && (Date.now() - lastRefresh >= 15_000 || settled)) {
+          lastRefresh = Date.now();
+          router.refresh();
+        }
+      },
+      onRestriction(restrictions) {
+        if (mounted.current) { setSnapshot((data) => ({ ...data, restrictions })); setObservedAt(Date.now()); setStatusError(false); }
+      },
+      onError() { if (mounted.current) { setObservedAt(Date.now()); setStatusError(true); } },
+    }, { visible: () => document.visibilityState !== "hidden" });
+    poller.current = observer;
+    const onUpload = (event: Event) => {
+      const id = (event as CustomEvent<{ eventId?: string }>).detail?.eventId;
+      if (!id || id === eventId) observer.wake(true);
     };
-
-    const poll = async () => {
-      if (isCancelled || isPollingRef.current) return;
-      isPollingRef.current = true;
-
-      abortControllerRef.current = new AbortController();
-      let nextPollDelay: number | null = null;
-
-      try {
-        const res = await fetch(`/api/events/${eventId}/processing-status`, {
-          signal: abortControllerRef.current.signal,
-        });
-
-        if (isCancelled) return;
-
-        if (!res.ok) {
-          nextPollDelay = 5000;
-          return;
-        }
-
-        const data = await res.json();
-        if (isCancelled) return;
-
-        setStats(data.stats);
-
-        const photosToProcess: { id: string }[] = data.photosToProcess || [];
-        setBacklog(photosToProcess.length);
-
-        // Claim and start up to 2 concurrent
-        for (const photo of photosToProcess) {
-          if (activeProcessingRef.current.size >= 2) break;
-
-          if (!activeProcessingRef.current.has(photo.id)) {
-            activeProcessingRef.current.add(photo.id);
-            setActiveCount(activeProcessingRef.current.size);
-
-            fetch(`/api/photos/${photo.id}/process`, { method: "POST" })
-              .finally(() => {
-                if (isCancelled) return;
-                activeProcessingRef.current.delete(photo.id);
-                setActiveCount(activeProcessingRef.current.size);
-                schedulePoll(500);
-              });
-          }
-        }
-
-        const { pendingCount = 0, processingCount = 0 } = data.stats || {};
-        const isIdle =
-          photosToProcess.length === 0 &&
-          processingCount === 0 &&
-          pendingCount === 0 &&
-          activeProcessingRef.current.size === 0;
-
-        if (!isIdle) {
-          nextPollDelay = 3000;
-        }
-      } catch (error) {
-        if (isCancelled) return;
-        if (error instanceof DOMException && error.name === "AbortError") {
-          return;
-        }
-        console.error("Failed to poll processing status", error);
-        nextPollDelay = 5000;
-      } finally {
-        isPollingRef.current = false;
-        abortControllerRef.current = null;
-        if (!isCancelled) {
-          if (needsRepollRef.current) {
-            needsRepollRef.current = false;
-            schedulePoll(500);
-          } else if (nextPollDelay !== null) {
-            schedulePoll(nextPollDelay);
-          }
-        }
-      }
-    };
-
-    const handlePhotoUploaded = (e: Event) => {
-      const customEvent = e as CustomEvent<{ eventId?: string }>;
-      if (!customEvent.detail?.eventId || customEvent.detail.eventId === eventId) {
-        schedulePoll(0);
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        schedulePoll(0);
-      }
-    };
-
-    window.addEventListener("photo-uploaded", handlePhotoUploaded);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
-    schedulePoll(0);
-
+    const onVisibility = () => document.visibilityState === "hidden" ? observer.pause() : observer.wake();
+    window.addEventListener("photo-uploaded", onUpload);
+    window.addEventListener("photo-upload-started", onUpload);
+    document.addEventListener("visibilitychange", onVisibility);
+    observer.wake();
     return () => {
-      isCancelled = true;
-      needsRepollRef.current = false;
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-        abortControllerRef.current = null;
-      }
-      window.removeEventListener("photo-uploaded", handlePhotoUploaded);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      mounted.current = false;
+      observer.stop();
+      poller.current = null;
+      window.removeEventListener("photo-uploaded", onUpload);
+      window.removeEventListener("photo-upload-started", onUpload);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [eventId]);
+    // RSC props acknowledge READY tiles above without restarting observation or its recovery grace period.
+  }, [eventId, router]);
 
-  if (!stats) return null;
+  useEffect(() => {
+    const nextExpiry = Math.min(...snapshot.photos.filter((photo) => photo.status === "PROCESSING")
+      .map((photo) => photo.processingLeaseExpiresAt ? Date.parse(photo.processingLeaseExpiresAt) : NaN)
+      .filter((expiry) => Number.isFinite(expiry) && expiry > observedAt));
+    if (!Number.isFinite(nextExpiry)) return;
+    // Display-only clock: a stalled status request must not leave an expired lease
+    // looking healthy. This callback never claims, retries, or makes a request.
+    const leaseDisplayTimer = setTimeout(() => { if (mounted.current) setObservedAt(Date.now()); }, Math.max(0, nextExpiry - Date.now() + 1));
+    return () => clearTimeout(leaseDisplayTimer);
+  }, [snapshot.photos, observedAt]);
 
-  const totalActive = stats.processingCount + backlog;
-  if (totalActive === 0 && stats.failedCount === 0) return null;
+  async function requestRetry(photo: ProcessingPhoto) {
+    if (!retryPermitted(photo, snapshot.restrictions) || pendingRef.current.has(photo.id) || acceptedRef.current.has(photo.id)) return;
+    pendingRef.current.add(photo.id);
+    setPending(new Set(pendingRef.current));
+    setMessages((current) => ({ ...current, [photo.id]: { text: "Requesting another retry cycle…", error: false, attempt: photo.processingAttempts } }));
+    try {
+      await retryPhotoProcessing(photo.id);
+      if (!mounted.current) return;
+      acceptedRef.current.set(photo.id, photo.processingAttempts);
+      setMessages((current) => ({ ...current, [photo.id]: { text: "Retry requested. Processing has not completed yet.", error: false, attempt: photo.processingAttempts } }));
+    } catch (error) {
+      if (mounted.current) setMessages((current) => ({ ...current, [photo.id]: { text: safeProcessingError(error), error: true, attempt: photo.processingAttempts } }));
+    } finally {
+      pendingRef.current.delete(photo.id);
+      if (mounted.current) { setPending(new Set(pendingRef.current)); poller.current?.wake(true); }
+    }
+  }
 
   return (
-    <div className="mt-8 bg-blue-50 border border-blue-200 p-4 rounded-lg flex items-center justify-between shadow-sm">
-      <div className="flex items-center space-x-3">
-        {totalActive > 0 ? (
-          <Loader2 className="w-5 h-5 text-blue-600 animate-spin" />
-        ) : (
-          <div className="w-5 h-5" />
-        )}
+    <section aria-labelledby="processing-heading" className="mt-8 space-y-4 rounded-lg border border-gray-200 bg-white p-4 shadow-sm sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="text-sm font-medium text-blue-900">
-            {totalActive > 0 ? "Processing Photos" : "Processing Complete"}
-          </h3>
-          <p className="text-xs text-blue-700">
-            {totalActive > 0 
-              ? `${activeCount} processing now, ${Math.max(0, backlog - activeCount)} in queue...`
-              : "All valid uploads processed."}
-          </p>
+          <h2 id="processing-heading" className="text-xl font-semibold text-gray-900">Photo processing</h2>
+          <p className="mt-1 text-sm text-gray-600">Original uploads and server processing are separate steps. Only READY photos appear in the gallery.</p>
+        </div>
+        <button type="button" onClick={() => poller.current?.wake()} className="inline-flex items-center gap-2 rounded-md border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50">
+          <RefreshCw className="h-4 w-4" /> Refresh status
+        </button>
+      </div>
+
+      {restricted && <p role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+        {snapshot.restrictions.blocked ? "This event is blocked. Processing and retries are unavailable." : snapshot.restrictions.suspended ? "Your account is suspended. Processing and retries are unavailable." : "Your access could not be verified. Sign in again or refresh the page."}
+      </p>}
+      {statusError && <p role="alert" className="rounded-md bg-amber-50 p-3 text-sm text-amber-900">Status is temporarily unavailable. These are last known results; active processing cannot be confirmed. Status checks will retry.</p>}
+
+      <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+        {[ ["Pending upload", summary.pending], ["Uploaded / queued", summary.queued], [restricted || statusError ? "Live leases (last reported)" : "Live processing", summary.processing], ["READY", summary.ready],
+          ["Waiting / auto retry", summary.waiting + summary.retryable], ["Cycle exhausted", summary.exhausted], ["Interrupted", summary.expired], ["Needs inspection", summary.invalid] ].map(([label, count]) => (
+          <div key={label} className="rounded-md bg-gray-50 px-3 py-2"><p className="text-xs text-gray-600">{label}</p><p className="mt-1 text-lg font-semibold text-gray-900">{count}</p></div>
+        ))}
+      </div>
+      <div>
+        <p className="mb-2 text-sm font-medium text-gray-800">{summary.ready} of {summary.total} photos READY ({summary.readyPercent}%)</p>
+        <div role="progressbar" aria-label="Photos READY" aria-valuemin={0} aria-valuemax={100} aria-valuenow={summary.readyPercent} aria-valuetext={`${summary.ready} of ${summary.total} photos READY`} className="h-2.5 overflow-hidden rounded-full bg-gray-200">
+          <div className="h-full rounded-full bg-blue-600 transition-all" style={{ width: `${summary.readyPercent}%` }} />
         </div>
       </div>
-      <div className="text-right text-xs text-blue-800 space-x-3">
-        <span className="font-medium">Ready: {stats.readyCount}</span>
-        {stats.failedCount > 0 && <span className="font-medium text-red-600">Failed: {stats.failedCount}</span>}
-      </div>
-    </div>
+      <p className="rounded-md bg-blue-50 p-3 text-sm text-blue-900">{restricted ? "Processing and retry requests are unavailable until the restriction is resolved. Contact the platform operator." : "Keep this page open until file uploads finish. After originals are uploaded, you may close it; server-side processing and later recovery are best-effort and can be delayed. Reopen this page to check progress or request an eligible retry."}</p>
+
+      {!snapshot.restrictions.suspended && !snapshot.restrictions.unauthorized && <>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <label className="text-sm text-gray-700">Show photos <select value={filter} onChange={(event) => { setFilter(event.target.value); setPage(0); }} className="ml-2 rounded-md border border-gray-300 bg-white px-2 py-2">
+            <option value="all">All states</option><option value="unfinished">Not READY</option><option value="attention">Failures / interruptions</option>
+          </select></label>
+          <p className="text-xs text-gray-500">{rows.length ? currentPage * PAGE_SIZE + 1 : 0}–{Math.min((currentPage + 1) * PAGE_SIZE, rows.length)} of {rows.length}</p>
+        </div>
+        {rows.length === 0 ? <p className="py-4 text-sm text-gray-500">No photos in this view.</p> : <ul className="divide-y divide-gray-200 rounded-md border border-gray-200">
+          {visible.map((photo) => {
+            const state = photoProcessingState(photo, now);
+            const busy = pending.has(photo.id);
+            const accepted = acceptedRef.current.has(photo.id);
+            const notice = messages[photo.id];
+            return <li key={photo.id} className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <p className="truncate text-sm font-medium text-gray-900" title={photo.fileName}>{photo.fileName}</p>
+                <p className={`flex items-center gap-2 text-sm ${["exhausted", "invalid", "expired"].includes(state) ? "text-red-700" : state === "ready" ? "text-green-700" : "text-gray-700"}`}>
+                  {state === "processing" && !restricted && !statusError ? <Loader2 className="h-4 w-4 shrink-0 animate-spin" /> : state === "ready" ? <CheckCircle className="h-4 w-4 shrink-0" /> : <AlertCircle className="h-4 w-4 shrink-0" />}
+                  {PROCESSING_LABELS[state]}{restricted || statusError ? " (last known)" : ""}
+                </p>
+                <p className="text-xs text-gray-600">{restricted || statusError ? "Last known state; current processing cannot be confirmed." : processingDetail(photo, now)}</p>
+                <p className="text-xs text-gray-500">{attemptDescription(photo)}</p>
+                {photo.processingError && <p className="text-xs text-red-700">{safeProcessingError(photo.processingError, "The previous processing attempt did not finish successfully.")}</p>}
+                {notice && <p role={notice.error ? "alert" : "status"} className={`text-xs ${notice.error ? "text-red-700" : "text-blue-800"}`}>{notice.text}</p>}
+              </div>
+              {retryPermitted(photo, snapshot.restrictions) && <button type="button" disabled={busy || accepted || statusError} onClick={() => { void requestRetry(photo); }} aria-label={`Retry processing ${photo.fileName}`} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-md bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">
+                {busy && <Loader2 className="h-4 w-4 animate-spin" />}{busy ? "Requesting…" : accepted ? "Retry requested" : "Retry processing"}
+              </button>}
+            </li>;
+          })}
+        </ul>}
+        {rows.length > PAGE_SIZE && <nav aria-label="Processing photo pages" className="flex items-center justify-between gap-3 text-sm">
+          <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)} className="rounded-md border px-3 py-2 disabled:opacity-40">Previous</button>
+          <span>Page {currentPage + 1} of {lastPage + 1}</span>
+          <button type="button" disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)} className="rounded-md border px-3 py-2 disabled:opacity-40">Next</button>
+        </nav>}
+      </>}
+    </section>
   );
 }
