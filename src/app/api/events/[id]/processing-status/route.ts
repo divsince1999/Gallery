@@ -25,11 +25,12 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     `;
     const eligibleIds = new Set(eligible.map((row) => row.id));
     const photos = await prisma.photo.findMany({ where: { eventId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      select: { id: true, status: true, fileName: true, processingAttempts: true, processingLeaseExpiresAt: true, processingError: true, updatedAt: true } });
+      select: { id: true, status: true, fileName: true, originalKey: true, processingAttempts: true, processingLeaseExpiresAt: true, processingError: true, updatedAt: true } });
     const now = Date.now();
     const liveProcessingCount = photos.filter((photo) => photo.status === "PROCESSING" && photo.processingLeaseExpiresAt !== null && photo.processingLeaseExpiresAt.getTime() > now).length;
     const processingCount = photos.filter((photo) => photo.status === "PROCESSING" && (photo.processingLeaseExpiresAt === null || photo.processingLeaseExpiresAt.getTime() > now)).length;
-    const described = photos.map((photo) => ({ ...photo,
+    const described = photos.map(({ originalKey, ...photo }) => ({ ...photo,
+      canCheckUpload: photo.status === "PENDING" && !!originalKey,
       processingError: photo.processingError ? safeProcessingError(photo.processingError, "The previous processing attempt did not finish successfully.") : null,
       retry: { ...retryDetails(photo, now), eligible: eligibleIds.has(photo.id) } }));
     if (swept > 0) {

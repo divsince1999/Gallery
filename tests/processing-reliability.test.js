@@ -260,18 +260,23 @@ test("dispatch awaits only 202, bounds acceptance to 3s, and will not follow red
 test("verifyUpload commits PENDING -> UPLOADED before failed dispatch; duplicate verification sends no tick", async () => {
   for (const changed of [1, 0]) {
     const order = [];
-    const db = { photo: { findUnique: async () => ({ eventId: EVENT, originalKey: "original", event: { photographerId: OWNER, isBlocked: false } }) },
+    const photo = { eventId: EVENT, status: changed ? "PENDING" : "UPLOADED", originalKey: "original",
+      fileSize: 100n, mimeType: "image/jpeg", processingAttempts: 0, event: { photographerId: OWNER, isBlocked: false } };
+    const findUnique = async () => photo;
+    const db = { photo: { findUnique },
       $transaction: async (fn) => { const result = await fn({ $queryRaw: async (...args) => sqlOf(args).text.includes('FROM "Photographer"')
         ? [{ status: "ACTIVE" }] : [{ id: EVENT, photographerId: OWNER, isBlocked: false }],
-        photo: { updateMany: async (args) => { assert.equal(args.where.status, "PENDING"); assert.equal(args.data.status, "UPLOADED"); return { count: changed }; } } }); order.push("commit"); return result; } };
+        photo: { findUnique, updateMany: async (args) => { assert.equal(args.where.status, "PENDING"); assert.equal(args.data.status, "UPLOADED"); return { count: changed }; } } }); order.push("commit"); return result; } };
     const h = harness({ "src/lib/db.ts": { prisma: db },
       "src/lib/auth-guards.ts": { requireActivePhotographer: async () => ({ id: OWNER }) },
-      "src/lib/r2.ts": { r2Client: { send: async (command) => { assert.equal(command.kind, "HeadObjectCommand"); order.push("head"); } } },
+      "src/lib/r2.ts": { r2Client: { send: async (command) => { assert.equal(command.kind, "HeadObjectCommand"); order.push("head");
+        return { ContentLength: 100, ContentType: "image/jpeg" }; } } },
       "@aws-sdk/s3-request-presigner": {},
       "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async (id) => { assert.equal(id, EVENT); order.push("failed-dispatch"); return { accepted: false }; } },
     });
-    assert.equal((await h.load("src/app/dashboard/events/[id]/actions.ts").verifyUpload(PHOTO)).success, true);
-    assert.deepEqual(order, changed ? ["head", "commit", "failed-dispatch"] : ["head", "commit"]);
+    assert.equal((await h.load("src/app/dashboard/events/[id]/actions.ts").verifyUpload(PHOTO)).code,
+      changed ? "NEWLY_VERIFIED" : "ALREADY_VERIFIED");
+    assert.deepEqual(order, changed ? ["head", "commit", "failed-dispatch"] : ["commit"]);
   }
 });
 test("manual retry action authenticates, validates, calls shared retry and dispatches only on transition", async () => {

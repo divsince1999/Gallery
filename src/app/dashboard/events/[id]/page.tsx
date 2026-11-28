@@ -32,6 +32,7 @@ export default async function EventDetailsPage({
           width: true,
           height: true,
           fileName: true,
+          originalKey: true,
           processingAttempts: true,
           processingLeaseExpiresAt: true,
           processingError: true,
@@ -150,6 +151,7 @@ export default async function EventDetailsPage({
       
       <ProcessingDriver key={event.id} eventId={event.id} initialBlocked={event.isBlocked} initialObservedAt={initialObservedAt} initialPhotos={event.photos.map((photo) => ({
         id: photo.id, fileName: photo.fileName, status: photo.status, processingAttempts: photo.processingAttempts,
+        canCheckUpload: photo.status === "PENDING" && !!photo.originalKey,
         processingError: photo.processingError ? safeProcessingError(photo.processingError, "The previous processing attempt did not finish successfully.") : null,
         processingLeaseExpiresAt: photo.processingLeaseExpiresAt?.toISOString() ?? null,
         updatedAt: photo.updatedAt.toISOString(),
@@ -167,7 +169,7 @@ export default async function EventDetailsPage({
             </div>
           </div>
 
-          <BulkUploader eventId={event.id} />
+          <BulkUploader key={event.id} eventId={event.id} />
         </>
       )}
 

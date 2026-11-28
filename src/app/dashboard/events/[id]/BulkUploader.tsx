@@ -1,12 +1,14 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect } from "react";
-import { useDropzone } from "react-dropzone";
-import { generateUploadUrl, verifyUpload } from "./actions";
+import { useDropzone, type FileRejection } from "react-dropzone";
 import { UploadCloud, XCircle, CheckCircle, AlertCircle, RefreshCw, Loader2, Image as ImageIcon } from "lucide-react";
-import { safeProcessingError } from "@/lib/processing-status";
+import { finalUploadIssue, MAX_UPLOAD_ATTEMPTS, runUploadAttempt, uploadRetryDelay,
+  type UploadIssue, type UploadResume, type UploadStage } from "./upload-retry";
+import { RESELECT_PENDING_UPLOAD_EVENT, UPLOAD_ACTIVITY_EVENT,
+  type PendingUploadSelection, type UploadActivity } from "@/lib/upload-recovery-events";
 
-type UploadState = "QUEUED" | "UPLOADING" | "VERIFYING" | "UPLOADED" | "FAILED" | "DUPLICATE/SKIPPED";
+type UploadState = UploadStage | "QUEUED" | "RETRYING" | "UPLOADED" | "FAILED" | "DUPLICATE/SKIPPED";
 
 interface QueuedFile {
   id: string; // internal unique id for tracking
@@ -14,22 +16,30 @@ interface QueuedFile {
   status: UploadState;
   progress: number; // 0-100
   bytesUploaded: number;
-  photoId?: string; // from server
-  errorMessage?: string;
+  attempt: number;
+  resume?: UploadResume;
+  issue?: UploadIssue;
 }
 
 const MAX_CONCURRENT_UPLOADS = 4;
+
+function uploadInProgress(file: QueuedFile) {
+  return !["UPLOADED", "FAILED", "DUPLICATE/SKIPPED"].includes(file.status);
+}
 
 export default function BulkUploader({ eventId }: { eventId: string }) {
   // Authoritative scheduler state
   const filesRef = useRef<QueuedFile[]>([]);
   const activeUploadsRef = useRef<Set<string>>(new Set());
+  const activePhotoIdsRef = useRef(new Set<string>());
 
   // React state purely for rendering
   const [files, setFiles] = useState<QueuedFile[]>([]);
+  const [hasRejectedFiles, setHasRejectedFiles] = useState(false);
   const queueProcessorRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const processQueueRef = useRef<(() => void) | null>(null);
-  const isUploadingRef = useRef(false);
+  const lifetimeRef = useRef<AbortController | null>(null);
+  const retryTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
   // Stats for the header
   const totalSelected = files.length;
@@ -37,133 +47,155 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
   const totalBytesUploaded = files.reduce((acc, f) => acc + f.bytesUploaded, 0);
   const uploadedCount = files.filter(f => f.status === "UPLOADED").length;
   const failedCount = files.filter(f => f.status === "FAILED").length;
+  const retryableFailedCount = files.filter(f => f.status === "FAILED" && f.issue?.canRetry).length;
   const skippedCount = files.filter(f => f.status === "DUPLICATE/SKIPPED").length;
-  const uploadingCount = files.filter(f => f.status === "UPLOADING" || f.status === "VERIFYING").length;
+  const uploadingCount = files.filter(f => ["REGISTERING", "UPLOADING", "VERIFYING"].includes(f.status)).length;
+  const retryingCount = files.filter(f => f.status === "RETRYING").length;
 
   const overallProgress = totalBytesSelected > 0 
     ? Math.round((totalBytesUploaded / totalBytesSelected) * 100) 
     : 0;
 
+  const reportUploadActivity = useCallback((photoId: string, active: boolean) => {
+    const ids = activePhotoIdsRef.current;
+    if (ids.has(photoId) === active) return;
+    if (active) ids.add(photoId);
+    else ids.delete(photoId);
+    window.dispatchEvent(new CustomEvent<UploadActivity>(UPLOAD_ACTIVITY_EVENT, { detail: { eventId, photoId, active } }));
+  }, [eventId]);
+
   // Prevent leaving while uploading
   useEffect(() => {
+    const lifetime = new AbortController();
+    lifetimeRef.current = lifetime;
+    const retryTimers = retryTimersRef.current;
+    const activeUploads = activeUploadsRef.current;
+    const activePhotoIds = activePhotoIdsRef.current;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (isUploadingRef.current) {
+      if (filesRef.current.some(uploadInProgress)) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, []);
+    return () => {
+      lifetime.abort();
+      if (queueProcessorRef.current !== null) clearTimeout(queueProcessorRef.current);
+      queueProcessorRef.current = null;
+      for (const timer of retryTimers.values()) clearTimeout(timer);
+      retryTimers.clear();
+      activeUploads.clear();
+      for (const photoId of activePhotoIds) reportUploadActivity(photoId, false);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [reportUploadActivity]);
 
   const updateFile = useCallback((id: string, updates: Partial<QueuedFile>) => {
     filesRef.current = filesRef.current.map(f => f.id === id ? { ...f, ...updates } : f);
     setFiles(filesRef.current);
   }, []);
 
-  const uploadFile = useCallback(async (qf: QueuedFile) => {
-    try {
-      // 1. JIT Generate URL
-      const metadata = { name: qf.file.name, size: qf.file.size, type: qf.file.type };
-      const res = await generateUploadUrl(eventId, metadata, qf.photoId);
-      
-      if (res.duplicate) {
-        updateFile(qf.id, { 
-          status: "DUPLICATE/SKIPPED", 
-          progress: 100, 
-          bytesUploaded: qf.file.size 
-        });
-        window.dispatchEvent(new CustomEvent("photo-uploaded", { detail: { eventId } }));
-        return;
-      }
+  const wakeQueue = useCallback(() => {
+    if (!lifetimeRef.current || lifetimeRef.current.signal.aborted || queueProcessorRef.current !== null) return;
+    queueProcessorRef.current = setTimeout(() => {
+      queueProcessorRef.current = null;
+      processQueueRef.current?.();
+    }, 100);
+  }, []);
 
-      if (!res.url || !res.photoId) {
-        throw new Error("Invalid response from server");
-      }
-
-      const { url, photoId } = res;
-      updateFile(qf.id, { status: "UPLOADING", photoId });
-      // The database now contains PENDING even while the original is transferring.
-      window.dispatchEvent(new CustomEvent("photo-upload-started", { detail: { eventId } }));
-
-      // 2. XHR Upload for precise progress
-      await new Promise<void>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("PUT", url, true);
-        xhr.setRequestHeader("Content-Type", qf.file.type);
-        
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            const percentComplete = Math.round((e.loaded / e.total) * 100);
-            updateFile(qf.id, { 
-              progress: percentComplete, 
-              bytesUploaded: e.loaded 
-            });
-          }
-        };
-
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve();
-          } else {
-            reject(new Error(`Upload failed with status ${xhr.status}`));
-          }
-        };
-
-        xhr.onerror = () => reject(new Error("Network error during upload"));
-        xhr.send(qf.file);
+  const uploadFile = useCallback(async (qf: QueuedFile, signal: AbortSignal) => {
+    let activePhotoId = qf.resume?.photoId;
+    if (activePhotoId) reportUploadActivity(activePhotoId, true);
+    const result = await runUploadAttempt({
+      eventId,
+      file: qf.file,
+      signal,
+      resume: qf.resume,
+      onStage: (status) => updateFile(qf.id, { status }),
+      onTransfer: (photoId) => {
+        activePhotoId = photoId;
+        reportUploadActivity(photoId, true);
+        updateFile(qf.id, { progress: 0, bytesUploaded: 0 });
+        window.dispatchEvent(new CustomEvent("photo-upload-started", { detail: { eventId } }));
+      },
+      onProgress: (progress, bytesUploaded) => updateFile(qf.id, { progress, bytesUploaded }),
+    });
+    if (signal.aborted || result.kind === "cancelled") return;
+    if (result.kind === "complete") {
+      if (activePhotoId) reportUploadActivity(activePhotoId, false);
+      updateFile(qf.id, {
+        status: result.duplicate ? "DUPLICATE/SKIPPED" : "UPLOADED",
+        bytesUploaded: qf.file.size, progress: 100, resume: undefined, issue: undefined,
       });
-
-      // 3. Server Verification
-      updateFile(qf.id, { status: "VERIFYING" });
-      await verifyUpload(photoId);
-      
-      // 4. Final Success
-      updateFile(qf.id, { status: "UPLOADED", bytesUploaded: qf.file.size, progress: 100 });
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("photo-uploaded", { detail: { eventId } }));
-      }
-      
-    } catch (error) {
-      updateFile(qf.id, { 
-        status: "FAILED", 
-        errorMessage: safeProcessingError(error, "Upload confirmation failed. Check processing status before retrying this file.")
-      });
+      window.dispatchEvent(new CustomEvent("photo-uploaded", { detail: { eventId } }));
+      return;
     }
-  }, [eventId, updateFile]);
+    const delay = result.retryable ? uploadRetryDelay(qf.attempt, result.retryNotBefore) : undefined;
+    if (delay === undefined) {
+      if (activePhotoId) reportUploadActivity(activePhotoId, false);
+      updateFile(qf.id, { status: "FAILED", resume: result.resume, issue: finalUploadIssue(result) });
+      return;
+    }
+
+    updateFile(qf.id, { status: "RETRYING", resume: result.resume, issue: undefined });
+    const timer = setTimeout(() => {
+      if (signal.aborted || retryTimersRef.current.get(qf.id) !== timer) return;
+      retryTimersRef.current.delete(qf.id);
+      updateFile(qf.id, { status: "QUEUED", attempt: qf.attempt + 1 });
+      wakeQueue();
+    }, delay);
+    retryTimersRef.current.set(qf.id, timer);
+  }, [eventId, reportUploadActivity, updateFile, wakeQueue]);
 
   const processQueue = useCallback(() => {
+    const signal = lifetimeRef.current?.signal;
+    if (!signal || signal.aborted) return;
     while (activeUploadsRef.current.size < MAX_CONCURRENT_UPLOADS) {
-      const toStart = filesRef.current.find(f => f.status === "QUEUED" && !activeUploadsRef.current.has(f.id));
-      if (!toStart) break;
-
-      // Acquire active-upload lock
-      activeUploadsRef.current.add(toStart.id);
-      
-      // Mark as uploading in authoritative state and trigger render
-      updateFile(toStart.id, { status: "UPLOADING" });
-
-      // Start the upload asynchronously
-      uploadFile(toStart).finally(() => {
-        // Release active-upload lock regardless of success or failure
-        activeUploadsRef.current.delete(toStart.id);
-        
-        // Trigger the next tick of the queue
-        if (queueProcessorRef.current) clearTimeout(queueProcessorRef.current);
-        if (processQueueRef.current) {
-          queueProcessorRef.current = setTimeout(processQueueRef.current, 100);
-        }
+      const next = filesRef.current.find(f => f.status === "QUEUED" && !activeUploadsRef.current.has(f.id));
+      if (!next) break;
+      activeUploadsRef.current.add(next.id);
+      updateFile(next.id, { status: "REGISTERING" });
+      void uploadFile(next, signal).finally(() => {
+        if (signal.aborted) return;
+        activeUploadsRef.current.delete(next.id);
+        wakeQueue();
       });
     }
-
-    isUploadingRef.current = activeUploadsRef.current.size > 0;
-  }, [uploadFile, updateFile]);
+  }, [uploadFile, updateFile, wakeQueue]);
 
   useEffect(() => {
     processQueueRef.current = processQueue;
   }, [processQueue]);
 
-  const onDrop = useCallback((acceptedFiles: File[]) => {
+  useEffect(() => {
+    function reselect(event: Event) {
+      const detail = (event as CustomEvent<PendingUploadSelection>).detail;
+      if (!detail || detail.eventId !== eventId || event.defaultPrevented || !event.cancelable ||
+          !lifetimeRef.current || lifetimeRef.current.signal.aborted) return;
+      const { photoId, file } = detail;
+      const sameUpload = (item: QueuedFile) => item.file.name === file.name && item.file.size === file.size;
+      if (activePhotoIdsRef.current.has(photoId) || filesRef.current.some((item) =>
+        uploadInProgress(item) && sameUpload(item))) return;
+
+      // A lost registration response can leave a failed item without its photo ID.
+      const remaining = filesRef.current.filter((item) => item.resume?.photoId !== photoId &&
+        !(item.status === "FAILED" && !item.resume && sameUpload(item)));
+      filesRef.current = [...remaining, {
+        id: "recovery:" + photoId, file, status: "QUEUED", attempt: 1, progress: 0, bytesUploaded: 0,
+        resume: { photoId, checkStoredOriginal: false, resendIfMissing: true },
+      }];
+      setFiles(filesRef.current);
+      reportUploadActivity(photoId, true);
+      // The panel uses default prevention to tell whether the queue accepted the file.
+      event.preventDefault();
+      wakeQueue();
+    }
+    window.addEventListener(RESELECT_PENDING_UPLOAD_EVENT, reselect);
+    return () => window.removeEventListener(RESELECT_PENDING_UPLOAD_EVENT, reselect);
+  }, [eventId, reportUploadActivity, wakeQueue]);
+
+  const onDrop = useCallback((acceptedFiles: File[], rejectedFiles: FileRejection[]) => {
+    setHasRejectedFiles(rejectedFiles.length > 0);
     const currentSignatures = new Set(filesRef.current.map(f => `${f.file.name}-${f.file.size}`));
     const newFiles: QueuedFile[] = [];
     
@@ -175,6 +207,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
           id: Math.random().toString(36).substring(7) + Date.now(),
           file,
           status: "QUEUED",
+          attempt: 1,
           progress: 0,
           bytesUploaded: 0
         });
@@ -182,22 +215,20 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
     }
     
     filesRef.current = [...filesRef.current, ...newFiles];
-    if (newFiles.length) isUploadingRef.current = true;
     setFiles(filesRef.current);
-
-    if (queueProcessorRef.current) clearTimeout(queueProcessorRef.current);
-    queueProcessorRef.current = setTimeout(processQueue, 100);
-  }, [processQueue]);
+    wakeQueue();
+  }, [wakeQueue]);
 
   const handleRetry = () => {
-    isUploadingRef.current = true;
-    filesRef.current = filesRef.current.map(f => 
-      f.status === "FAILED" ? { ...f, status: "QUEUED", progress: 0, bytesUploaded: 0, errorMessage: undefined } : f
+    filesRef.current = filesRef.current.map(f =>
+      f.status === "FAILED" && f.issue?.canRetry && (!f.resume || !activePhotoIdsRef.current.has(f.resume.photoId))
+        ? { ...f, status: "QUEUED", attempt: 1, issue: undefined } : f
     );
+    for (const item of filesRef.current) {
+      if (item.status === "QUEUED" && item.resume) reportUploadActivity(item.resume.photoId, true);
+    }
     setFiles(filesRef.current);
-    
-    if (queueProcessorRef.current) clearTimeout(queueProcessorRef.current);
-    queueProcessorRef.current = setTimeout(processQueue, 100);
+    wakeQueue();
   };
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({ 
@@ -212,7 +243,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
   return (
     <div className="bg-white p-6 rounded-lg shadow border border-gray-200 mt-8">
       <h2 className="text-xl font-semibold mb-4 text-gray-900">Upload Photos (Bulk)</h2>
-      <p className="mb-4 text-sm text-gray-600">This uploads original files. Photo processing is tracked separately above; 100% transferred does not mean READY. Keep this page open while files are queued, uploading or verifying.</p>
+      <p className="mb-4 text-sm text-gray-600">Photo processing is tracked separately above; 100% transferred does not mean READY. Keep this page open while originals are queued, uploading, verifying, or waiting to retry.</p>
       
       <div 
         {...getRootProps()} 
@@ -225,6 +256,9 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
         <p className="text-gray-600 font-medium">Drag & drop photos here, or click to select files</p>
         <p className="text-sm text-gray-500 mt-1">Supports JPEG, PNG, WebP</p>
       </div>
+      {hasRejectedFiles && (
+        <p role="alert" className="mt-2 text-sm text-red-700">Some files could not be added. Select JPEG, PNG, or WebP images.</p>
+      )}
 
       {totalSelected > 0 && (
         <div className="mt-8 space-y-6">
@@ -238,6 +272,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
               </div>
               <div className="text-right text-sm">
                 <div className="text-gray-600">Uploading: {uploadingCount}</div>
+                {retryingCount > 0 && <div className="text-amber-700">Retrying: {retryingCount}</div>}
                 {failedCount > 0 && <div className="text-red-600 font-medium">Failed: {failedCount}</div>}
                 {skippedCount > 0 && <div className="text-orange-600 font-medium">Skipped Duplicates: {skippedCount}</div>}
               </div>
@@ -250,13 +285,13 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
               ></div>
             </div>
 
-            {failedCount > 0 && (
+            {retryableFailedCount > 0 && (
               <button 
                 onClick={handleRetry}
                 className="mt-4 flex items-center text-sm text-white bg-red-600 hover:bg-red-700 px-4 py-2 rounded-md font-medium shadow-sm transition-colors"
               >
                 <RefreshCw className="w-4 h-4 mr-2" />
-                Retry {failedCount} Failed Uploads
+                Retry {retryableFailedCount} Failed Uploads
               </button>
             )}
           </div>
@@ -265,22 +300,34 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
             <ul className="divide-y divide-gray-200">
               {files.map(f => (
                 <li key={f.id} className="p-4 flex items-center justify-between hover:bg-gray-50 transition-colors">
-                  <div className="flex items-center space-x-3 truncate">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <ImageIcon className="w-5 h-5 text-gray-400 flex-shrink-0" />
-                    <div className="truncate">
+                    <div className="min-w-0">
                       <p className="text-sm font-medium text-gray-900 truncate" title={f.file.name}>{f.file.name}</p>
                       <p className="text-xs text-gray-500">{(f.file.size / 1024 / 1024).toFixed(2)} MB</p>
+                      {f.status !== "UPLOADED" && f.status !== "DUPLICATE/SKIPPED" && (
+                        <p className="text-xs text-gray-500">Upload attempt {f.attempt}/{MAX_UPLOAD_ATTEMPTS}</p>
+                      )}
+                      {f.status === "FAILED" && f.issue && (
+                        <div role="alert" className="mt-1 text-xs text-red-700">
+                          <p className="font-medium">{f.issue.message}</p>
+                          <p>{f.issue.action}</p>
+                        </div>
+                      )}
                     </div>
                   </div>
                   
                   <div className="flex items-center space-x-4 flex-shrink-0 ml-4 w-32 justify-end">
-                    {(f.status === "UPLOADING" || f.status === "VERIFYING") && (
+                    {(f.status === "REGISTERING" || f.status === "UPLOADING" || f.status === "VERIFYING") && (
                       <div className="flex items-center text-blue-600 text-sm">
                         <Loader2 className="w-4 h-4 mr-2 animate-spin flex-shrink-0" />
                         <span className="w-12 text-right">
-                          {f.status === "VERIFYING" ? "Verify" : `${f.progress}%`}
+                          {f.status === "REGISTERING" ? "Preparing" : f.status === "VERIFYING" ? "Verify" : `${f.progress}%`}
                         </span>
                       </div>
+                    )}
+                    {f.status === "RETRYING" && (
+                      <span className="text-xs text-amber-700">{`Retrying ${f.attempt + 1}/${MAX_UPLOAD_ATTEMPTS}`}</span>
                     )}
                     {f.status === "UPLOADED" && (
                       <div className="flex items-center gap-1 text-green-700 text-xs font-medium" title="Original uploaded and verified; processing is separate">
@@ -293,7 +340,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
                       </div>
                     )}
                     {f.status === "FAILED" && (
-                      <div className="flex items-center text-red-600 text-sm font-medium" title={f.errorMessage || "Failed"}>
+                      <div className="flex items-center text-red-600 text-sm font-medium" aria-hidden="true">
                         <XCircle className="w-5 h-5" />
                       </div>
                     )}

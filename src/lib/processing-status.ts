@@ -7,6 +7,7 @@ export interface ProcessingPhoto {
   processingLeaseExpiresAt: string | null;
   processingError: string | null;
   updatedAt: string;
+  canCheckUpload?: boolean;
   retry?: { eligible: boolean; retryAt: string | null; canManualRetry: boolean };
 }
 

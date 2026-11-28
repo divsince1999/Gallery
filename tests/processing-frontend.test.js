@@ -31,7 +31,7 @@ test("READY progress uses actual records and a changing denominator, never uploa
   assert.equal(model.processingSummary([]).readyPercent, 0);
   const source = fs.readFileSync(path.join(__dirname, "../src/app/dashboard/events/[id]/BulkUploader.tsx"), "utf8");
   assert.match(source, /100% transferred does not mean READY/);
-  assert.match(source, /Original uploaded/); assert.match(source, /Retry \{failedCount\} Failed Uploads/);
+  assert.match(source, /Original uploaded/); assert.match(source, /Retry \{retryableFailedCount\} Failed Uploads/);
 });
 test("frontend retry/backoff/cycle interpretation agrees with backend policy, including legacy failure zero", () => {
   const now = Date.now();
@@ -139,9 +139,10 @@ test("restrictions stop polling; transient errors back off without exposing tran
   await t.step(5000); assert.equal([...t.timers.values()][0].at, 15000); t.observer.stop();
 });
 
-function componentTest(photos, retry = async () => ({ success: true }), globals = {}) {
+function componentTest(photos, retry = async () => ({ success: true }), globals = {}, verifyUpload) {
   let cursor = 0, callbacks, mounted = true, writesAfterUnmount = 0;
   const slots = [], effects = [], listeners = new Map(), cleanup = [], wakeCalls = [];
+  const selections = [];
   let routerRefreshes = 0;
   const router = { refresh() { routerRefreshes++; } };
   const react = {
@@ -150,16 +151,23 @@ function componentTest(photos, retry = async () => ({ success: true }), globals 
     useRef(initial) { const key = cursor++; if (!(key in slots)) slots[key] = { current: initial }; return slots[key]; },
     useMemo: (fn) => fn(), useEffect(fn) { const key = cursor++; if (!(key in slots)) { slots[key] = true; effects.push(fn); } },
   };
-  const eventTarget = { addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: (name) => listeners.delete(name) };
+  const eventTarget = {
+    addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: (name) => listeners.delete(name),
+    dispatchEvent: (event) => { selections.push(event); return false; },
+  };
   const jsx = (type, props) => ({ type, props });
   const h = harness({ react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" }, "lucide-react": {},
-    "next/navigation": { useRouter: () => router }, "./actions": { retryPhotoProcessing: retry },
+    "next/navigation": { useRouter: () => router }, "./actions": { retryPhotoProcessing: retry, verifyUpload },
     "src/lib/processing-poller.ts": { createProcessingPoller: (id, value) => { assert.equal(id, EVENT); callbacks = value; return { wake: (...args) => wakeCalls.push(args), pause() {}, stop() {} }; } },
-  }, {}, { window: eventTarget, document: { ...eventTarget, visibilityState: "visible" }, ...globals });
+  }, {}, {
+    window: eventTarget, document: { ...eventTarget, visibilityState: "visible" },
+    CustomEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
+    ...globals,
+  });
   const Component = h.load("src/app/dashboard/events/[id]/ProcessingDriver.tsx").default;
   return { render() { cursor = 0; const tree = Component({ eventId: EVENT, initialPhotos: photos, initialObservedAt: globals.Date?.now() ?? Date.now() }); while (effects.length) cleanup.push(effects.shift()()); return tree; },
     snapshot(value) { callbacks.onSnapshot(value); }, restriction(value) { callbacks.onRestriction(value); }, error() { callbacks.onError(); },
-    unmount() { for (const fn of cleanup) fn?.(); mounted = false; }, listeners, wakeCalls,
+    unmount() { for (const fn of cleanup) fn?.(); mounted = false; }, listeners, wakeCalls, selections,
     get writesAfterUnmount() { return writesAfterUnmount; }, get routerRefreshes() { return routerRefreshes; } };
 }
 function nodes(tree, predicate) {
@@ -168,6 +176,97 @@ function nodes(tree, predicate) {
   return [...(predicate(tree) ? [tree] : []), ...nodes(tree.props?.children, predicate)];
 }
 const retryButtons = (tree) => nodes(tree, (n) => n.type === "button" && n.props["aria-label"]?.startsWith("Retry processing"));
+const uploadCheckButtons = (tree) => nodes(tree, (n) => n.type === "button" && n.props["aria-label"]?.startsWith("Check upload"));
+const originalPickers = (tree) => nodes(tree, (n) => n.type === "input" && n.props["aria-label"]?.startsWith("Select original"));
+const pendingUpload = () => ({ ...fixturePhotos()[0], canCheckUpload: true });
+
+test("Check upload is only available for eligible pending rows without a local upload or restriction", () => {
+  const photo = pendingUpload();
+  const c = componentTest([photo, { ...photo, id: "legacy", canCheckUpload: false }, { ...photo, id: "ready", status: "READY" }]);
+  assert.equal(uploadCheckButtons(c.render()).length, 1);
+  const activity = c.listeners.get("gallery-upload-activity");
+  activity({ detail: { eventId: "another-event", photoId: photo.id, active: true } });
+  assert.equal(uploadCheckButtons(c.render()).length, 1);
+  activity({ detail: { eventId: EVENT, photoId: photo.id, active: true } });
+  assert.equal(uploadCheckButtons(c.render()).length, 0);
+  assert.match(JSON.stringify(c.render()), /uploader is handling this file/);
+  activity({ detail: { eventId: EVENT, photoId: photo.id, active: false } });
+  assert.equal(uploadCheckButtons(c.render()).length, 1);
+  c.restriction({ blocked: true, suspended: false });
+  assert.equal(uploadCheckButtons(c.render()).length, 0);
+  c.restriction({ blocked: false, suspended: true });
+  assert.equal(uploadCheckButtons(c.render()).length, 0);
+  c.unmount();
+});
+
+test("Check upload prevents duplicate requests and refreshes status without crediting READY", async () => {
+  const photo = pendingUpload(), result = deferred(), checks = [];
+  const c = componentTest([photo], undefined, {}, (id) => { checks.push(id); return result.promise; });
+  const check = uploadCheckButtons(c.render())[0].props.onClick;
+  check(); check();
+  assert.deepEqual(checks, [photo.id]);
+  assert.equal(uploadCheckButtons(c.render())[0].props.disabled, true);
+  assert.match(JSON.stringify(c.render()), /Checking the original in storage/);
+  result.resolve({ success: true, code: "NEWLY_VERIFIED" });
+  await tick();
+  check();
+  assert.equal(checks.length, 1);
+  assert.deepEqual(c.wakeCalls.at(-1), [true]);
+  assert.match(JSON.stringify(c.render()), /Original verified/);
+  const progress = nodes(c.render(), (node) => node.props.role === "progressbar")[0];
+  assert.equal(progress.props["aria-valuenow"], 0);
+  c.snapshot(snapshot([{ ...photo, status: "UPLOADED", canCheckUpload: false }]));
+  assert.equal(uploadCheckButtons(c.render()).length, 0);
+  assert.match(JSON.stringify(c.render()), /Uploaded · queued/);
+  c.unmount();
+});
+
+test("only a confirmed missing original offers reselection for the exact pending photo", async () => {
+  for (const [code, message] of [
+    ["ORIGINAL_NOT_FOUND", /select the original file again/i],
+    ["ORIGINAL_METADATA_MISMATCH", /stored original does not match/i],
+    ["TEMPORARY_STORAGE_FAILURE", /storage is temporarily unavailable/i],
+    ["UNKNOWN_VERIFICATION_FAILURE", /original could not be verified/i],
+    ["OPERATION_RESTRICTED", /do not have access/i],
+  ]) {
+    const photo = pendingUpload();
+    const c = componentTest([photo], undefined, {}, async () => ({
+      success: false, code, message: "https://secret.invalid/?X-Amz-Signature=opaque",
+    }));
+    uploadCheckButtons(c.render())[0].props.onClick();
+    await tick();
+    assert.match(JSON.stringify(c.render()), message);
+    assert.doesNotMatch(JSON.stringify(c.render()), /secret\.invalid|X-Amz-Signature/);
+    const pickers = originalPickers(c.render());
+    assert.equal(pickers.length, code === "ORIGINAL_NOT_FOUND" ? 1 : 0);
+    if (pickers.length) {
+      const file = { name: photo.fileName, size: 1024, type: "image/jpeg" };
+      const currentTarget = { files: [file], value: "original.jpg" };
+      pickers[0].props.onChange({ currentTarget });
+      assert.equal(currentTarget.value, "");
+      assert.equal(c.selections[0].type, "gallery-reselect-pending-upload");
+      assert.equal(c.selections[0].cancelable, true);
+      assert.deepEqual({ ...c.selections[0].detail }, { eventId: EVENT, photoId: photo.id, file });
+      const activity = c.listeners.get("gallery-upload-activity");
+      activity({ detail: { eventId: EVENT, photoId: photo.id, active: true } });
+      assert.doesNotMatch(JSON.stringify(c.render()), message);
+      activity({ detail: { eventId: EVENT, photoId: photo.id, active: false } });
+      assert.equal(originalPickers(c.render()).length, 0);
+    }
+    c.unmount();
+  }
+});
+
+test("Check upload ignores a result arriving after unmount", async () => {
+  const result = deferred();
+  const c = componentTest([pendingUpload()], undefined, {}, () => result.promise);
+  uploadCheckButtons(c.render())[0].props.onClick();
+  c.unmount();
+  result.resolve({ success: true, code: "ALREADY_VERIFIED" });
+  await tick();
+  assert.equal(c.writesAfterUnmount, 0);
+  assert.equal(c.wakeCalls.length, 1);
+});
 test("manual retry prevents duplicate submission, shows pending/accepted states, refreshes polling and never claims READY", async () => {
   const pending = deferred(); let calls = 0;
   const photo = fixturePhotos()[6];
@@ -229,7 +328,8 @@ test("dashboard client props omit raw errors and unneeded derivative keys from p
   const owner = "33333333-3333-4333-8333-333333333333";
   const photo = { ...fixturePhotos()[6], updatedAt: new Date(), processingError: "Authorization Bearer secret-token-value",
     thumbKey: "private-thumb-key", webKey: "private-web-key", width: null, height: null };
-  const event = { id: EVENT, photographerId: owner, name: "Fixture", publicId: "fixture", isBlocked: false, status: "DRAFT", date: new Date(), photos: [photo] };
+  const pending = { ...photo, id: "pending-original", status: "PENDING", originalKey: "private-pending-original" };
+  const event = { id: EVENT, photographerId: owner, name: "Fixture", publicId: "fixture", isBlocked: false, status: "DRAFT", date: new Date(), photos: [photo, pending] };
   const jsx = (type, props) => ({ type, props });
   const h = harness({ "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" }, "lucide-react": {}, "next/link": "link",
     "next/navigation": { notFound: () => { throw new Error("Unexpected not found"); } },
@@ -239,9 +339,12 @@ test("dashboard client props omit raw errors and unneeded derivative keys from p
     "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async () => ({ accepted: false }) },
     "./BulkUploader": "upload", "./ProcessingDriver": "processing", "./GalleryGrid": "grid", "./PublishToggle": "publish" });
   const tree = await h.load("src/app/dashboard/events/[id]/page.tsx").default({ params: Promise.resolve({ id: EVENT }) });
-  const processing = nodes(tree, (n) => n.type === "processing")[0].props.initialPhotos[0];
+  const [processing, upload] = nodes(tree, (n) => n.type === "processing")[0].props.initialPhotos;
   assert.equal(processing.webKey, undefined); assert.equal(processing.thumbKey, undefined);
   assert.doesNotMatch(JSON.stringify(processing), /secret-token-value/);
+  assert.equal(upload.canCheckUpload, true);
+  assert.equal(upload.originalKey, undefined);
+  assert.doesNotMatch(JSON.stringify(tree), /private-pending-original/);
   assert.equal(nodes(tree, (n) => n.type === "grid")[0].props.photos[0].processingError, undefined);
 });
 test("status responses and unexpected retry errors never forward legacy tokens or SDK strings", async () => {
@@ -249,11 +352,17 @@ test("status responses and unexpected retry errors never forward legacy tokens o
   const secret = "Authorization: Bearer secret-token-value R2_ACCESS_KEY_ID=fake-key";
   const h = harness({ "src/lib/auth-guards.ts": { requireAuthenticatedUser: async () => ({ id: owner, status: "ACTIVE" }), requireActivePhotographer: async () => ({ id: owner }) },
     "src/lib/db.ts": { prisma: { event: { findUnique: async () => ({ photographerId: owner, isBlocked: false }) }, $queryRaw: async () => [],
-      photo: { findMany: async () => [{ ...fixturePhotos()[6], id: photoId, updatedAt: new Date(), processingError: secret }] } } },
+      photo: { findMany: async () => [
+        { ...fixturePhotos()[6], id: photoId, updatedAt: new Date(), processingError: secret },
+        { ...fixturePhotos()[0], updatedAt: new Date(), originalKey: "private-pending-original" },
+      ] } } },
     "src/lib/processing.ts": { sweepExpiredEventLeases: async () => 0, retryExhaustedPhoto: async () => { throw new Error(secret); } },
     "@aws-sdk/s3-request-presigner": {} });
   const response = await h.load("src/app/api/events/[id]/processing-status/route.ts").GET({}, { params: Promise.resolve({ id: EVENT }) });
-  assert.equal(response.status, 200); assert.doesNotMatch(await response.text(), /secret-token-value|fake-key/);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.doesNotMatch(JSON.stringify(body), /secret-token-value|fake-key|private-pending-original/);
+  assert.equal(body.photos.find((photo) => photo.status === "PENDING").canCheckUpload, true);
   await assert.rejects(h.load("src/app/dashboard/events/[id]/actions.ts").retryPhotoProcessing(photoId), /Unable to request processing retry/);
   assert.doesNotMatch(JSON.stringify(h.logs), /secret-token-value|fake-key/);
 });

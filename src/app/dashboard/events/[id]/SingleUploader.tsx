@@ -1,70 +1,80 @@
 "use client";
 
-import { useState } from "react";
-import { generateUploadUrl, verifyUpload } from "./actions";
+import { useEffect, useRef, useState } from "react";
+import { finalUploadIssue, MAX_UPLOAD_ATTEMPTS, runUploadAttempt, uploadRetryDelay,
+  type UploadIssue, type UploadResume, type UploadStage } from "./upload-retry";
 
 export default function SingleUploader({ eventId }: { eventId: string }) {
   const [file, setFile] = useState<File | null>(null);
-  const [status, setStatus] = useState<
-    "idle" | "getting_url" | "uploading" | "verifying" | "success" | "error"
-  >("idle");
-  const [errorMessage, setErrorMessage] = useState("");
+  const [status, setStatus] = useState<UploadStage | "idle" | "retrying" | "success" | "error">("idle");
+  const [errorIssue, setErrorIssue] = useState<UploadIssue | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const busy = useRef(false);
+  const resume = useRef<UploadResume | undefined>(undefined);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lifetime = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => {
+      controller.abort();
+      if (retryTimer.current !== null) clearTimeout(retryTimer.current);
+      retryTimer.current = null;
+      busy.current = false;
+    };
+  }, []);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
+    if (!busy.current && e.target.files?.length) {
+      resume.current = undefined;
       setFile(e.target.files[0]);
       setStatus("idle");
-      setErrorMessage("");
+      setErrorIssue(null);
+      setAttempt(0);
     }
   };
 
-  const handleUpload = async () => {
-    if (!file) return;
+  const handleUpload = () => {
+    const signal = lifetime.current?.signal;
+    const canStart = status === "idle" || (status === "error" && errorIssue?.canRetry);
+    if (!file || !signal || signal.aborted || busy.current || !canStart) return;
+    busy.current = true;
+    setErrorIssue(null);
 
-    try {
-      setStatus("getting_url");
-      setErrorMessage("");
-
-      const res = await generateUploadUrl(eventId, {
-        name: file.name,
-        size: file.size,
-        type: file.type,
+    async function run(cycleFile: File, cycleSignal: AbortSignal, currentAttempt: number) {
+      if (cycleSignal.aborted) return;
+      setAttempt(currentAttempt);
+      const result = await runUploadAttempt({
+        eventId, file: cycleFile, signal: cycleSignal, resume: resume.current, onStage: setStatus,
       });
-
-      if (res.duplicate) {
-        throw new Error("Duplicate file already exists.");
+      if (cycleSignal.aborted || result.kind === "cancelled") return;
+      if (result.kind === "complete") {
+        resume.current = undefined;
+        busy.current = false;
+        if (result.duplicate) {
+          setStatus("error");
+          setErrorIssue({ message: "This file already exists in the event.", action: "Select a different file.", canRetry: false });
+        } else {
+          setStatus("success");
+        }
+        return;
       }
-
-      if (!res.url || !res.photoId) {
-        throw new Error("Invalid response from server");
+      resume.current = result.resume;
+      const delay = result.retryable ? uploadRetryDelay(currentAttempt, result.retryNotBefore) : undefined;
+      if (delay === undefined) {
+        busy.current = false;
+        setStatus("error");
+        setErrorIssue(finalUploadIssue(result));
+        return;
       }
-
-      const { url, photoId } = res;
-
-      setStatus("uploading");
-
-      const uploadResponse = await fetch(url, {
-        method: "PUT",
-        body: file,
-        headers: {
-          "Content-Type": file.type,
-        },
-      });
-
-      if (!uploadResponse.ok) {
-        throw new Error(`Upload to R2 failed: ${uploadResponse.statusText}`);
-      }
-
-      setStatus("verifying");
-
-      await verifyUpload(photoId);
-
-      setStatus("success");
-    } catch (error) {
-      console.error(error);
-      setStatus("error");
-      setErrorMessage(error instanceof Error ? error.message : "An error occurred during upload");
+      setStatus("retrying");
+      retryTimer.current = setTimeout(() => {
+        retryTimer.current = null;
+        void run(cycleFile, cycleSignal, currentAttempt + 1);
+      }, delay);
     }
+    return run(file, signal, 1);
   };
 
   return (
@@ -94,9 +104,14 @@ export default function SingleUploader({ eventId }: { eventId: string }) {
           </div>
         )}
 
-        {status === "error" && (
-          <div className="text-sm text-red-600 bg-red-50 p-3 rounded">
-            {errorMessage}
+        {attempt > 0 && status !== "success" && (
+          <p className="text-xs text-gray-500">Upload attempt {attempt}/{MAX_UPLOAD_ATTEMPTS}</p>
+        )}
+
+        {status === "error" && errorIssue && (
+          <div role="alert" className="text-sm text-red-700 bg-red-50 p-3 rounded">
+            <p className="font-medium">{errorIssue.message}</p>
+            <p>{errorIssue.action}</p>
           </div>
         )}
 
@@ -108,15 +123,16 @@ export default function SingleUploader({ eventId }: { eventId: string }) {
 
         <button
           onClick={handleUpload}
-          disabled={!file || (status !== "idle" && status !== "error")}
+          disabled={!file || (status !== "idle" && (status !== "error" || !errorIssue?.canRetry))}
           className="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:bg-gray-300 disabled:cursor-not-allowed"
         >
           {status === "idle" && "Upload to R2"}
-          {status === "getting_url" && "Requesting URL..."}
-          {status === "uploading" && "Uploading to R2..."}
-          {status === "verifying" && "Verifying Upload..."}
+          {status === "REGISTERING" && "Requesting URL..."}
+          {status === "UPLOADING" && "Uploading to R2..."}
+          {status === "VERIFYING" && "Verifying Upload..."}
+          {status === "retrying" && `Retrying ${attempt + 1}/${MAX_UPLOAD_ATTEMPTS}...`}
           {status === "success" && "Upload Complete"}
-          {status === "error" && "Retry Upload"}
+          {status === "error" && (errorIssue?.canRetry ? "Retry Upload" : "Upload unavailable")}
         </button>
       </div>
     </div>

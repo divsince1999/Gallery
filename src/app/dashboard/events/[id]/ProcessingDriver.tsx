@@ -3,12 +3,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertCircle, CheckCircle, Loader2, RefreshCw } from "lucide-react";
-import { retryPhotoProcessing } from "./actions";
+import { retryPhotoProcessing, verifyUpload } from "./actions";
+import { uploadIssueForCode } from "./upload-retry";
+import { RESELECT_PENDING_UPLOAD_EVENT, UPLOAD_ACTIVITY_EVENT,
+  type PendingUploadSelection, type UploadActivity } from "@/lib/upload-recovery-events";
 import { createProcessingPoller } from "@/lib/processing-poller";
 import { attemptDescription, photoProcessingState, processingDetail, processingSummary, PROCESSING_LABELS,
   retryPermitted, safeProcessingError, type ProcessingPhoto, type ProcessingSnapshot } from "@/lib/processing-status";
 
 const PAGE_SIZE = 50;
+type UploadCheckNotice = { text: string; error: boolean; missing?: boolean };
 
 export default function ProcessingDriver({ eventId, initialPhotos = [], initialBlocked = false, initialObservedAt }: {
   eventId: string; initialPhotos?: ProcessingPhoto[]; initialBlocked?: boolean; initialObservedAt: number;
@@ -22,8 +26,12 @@ export default function ProcessingDriver({ eventId, initialPhotos = [], initialB
   const [page, setPage] = useState(0);
   const [pending, setPending] = useState<Set<string>>(new Set());
   const [messages, setMessages] = useState<Record<string, { text: string; error: boolean; attempt: number }>>({});
+  const [uploadNotices, setUploadNotices] = useState<Record<string, UploadCheckNotice>>({});
+  const [activeUploads, setActiveUploads] = useState<Set<string>>(new Set());
   const pendingRef = useRef(new Set<string>());
   const acceptedRef = useRef(new Map<string, number>());
+  const acceptedUploadChecks = useRef(new Set<string>());
+  const activeUploadsRef = useRef(new Set<string>());
   const mounted = useRef(false);
   const poller = useRef<ReturnType<typeof createProcessingPoller> | null>(null);
   const renderedReady = useRef(initialPhotos.filter((photo) => photo.status === "READY").length);
@@ -57,6 +65,11 @@ export default function ProcessingDriver({ eventId, initialPhotos = [], initialB
           const photo = data.photos.find((row) => row.id === id);
           if (!photo || photo.status !== "FAILED" || photo.processingAttempts > attempt) acceptedRef.current.delete(id);
         }
+        const pendingUploadIds = new Set(data.photos.filter((photo) => photo.status === "PENDING").map((photo) => photo.id));
+        for (const id of acceptedUploadChecks.current) {
+          if (!pendingUploadIds.has(id)) acceptedUploadChecks.current.delete(id);
+        }
+        setUploadNotices((current) => Object.fromEntries(Object.entries(current).filter(([id]) => pendingUploadIds.has(id))));
         const counts = processingSummary(data.photos);
         // Refresh actual READY tiles, throttled during large events; never infer readiness from upload completion.
         const changed = counts.ready !== renderedReady.current;
@@ -77,8 +90,22 @@ export default function ProcessingDriver({ eventId, initialPhotos = [], initialB
       if (!id || id === eventId) observer.wake(true);
     };
     const onVisibility = () => document.visibilityState === "hidden" ? observer.pause() : observer.wake();
+    const onUploadActivity = (event: Event) => {
+      const detail = (event as CustomEvent<UploadActivity>).detail;
+      if (!detail || detail.eventId !== eventId) return;
+      if (detail.active) activeUploadsRef.current.add(detail.photoId);
+      else activeUploadsRef.current.delete(detail.photoId);
+      setActiveUploads(new Set(activeUploadsRef.current));
+      if (detail.active) setUploadNotices((current) => {
+        if (!current[detail.photoId]) return current;
+        const next = { ...current };
+        delete next[detail.photoId];
+        return next;
+      });
+    };
     window.addEventListener("photo-uploaded", onUpload);
     window.addEventListener("photo-upload-started", onUpload);
+    window.addEventListener(UPLOAD_ACTIVITY_EVENT, onUploadActivity);
     document.addEventListener("visibilitychange", onVisibility);
     observer.wake();
     return () => {
@@ -87,6 +114,7 @@ export default function ProcessingDriver({ eventId, initialPhotos = [], initialB
       poller.current = null;
       window.removeEventListener("photo-uploaded", onUpload);
       window.removeEventListener("photo-upload-started", onUpload);
+      window.removeEventListener(UPLOAD_ACTIVITY_EVENT, onUploadActivity);
       document.removeEventListener("visibilitychange", onVisibility);
     };
     // RSC props acknowledge READY tiles above without restarting observation or its recovery grace period.
@@ -118,6 +146,59 @@ export default function ProcessingDriver({ eventId, initialPhotos = [], initialB
     } finally {
       pendingRef.current.delete(photo.id);
       if (mounted.current) { setPending(new Set(pendingRef.current)); poller.current?.wake(true); }
+    }
+  }
+
+  function uploadCheckAllowed(photo: ProcessingPhoto) {
+    return photo.status === "PENDING" && photo.canCheckUpload === true && !restricted && !statusError &&
+      !pendingRef.current.has(photo.id) && !acceptedUploadChecks.current.has(photo.id) && !activeUploadsRef.current.has(photo.id);
+  }
+
+  function setUploadNotice(photoId: string, notice: UploadCheckNotice) {
+    setUploadNotices((current) => ({ ...current, [photoId]: notice }));
+  }
+
+  async function checkUpload(photo: ProcessingPhoto) {
+    if (!uploadCheckAllowed(photo)) return;
+    pendingRef.current.add(photo.id);
+    setPending(new Set(pendingRef.current));
+    setUploadNotice(photo.id, { text: "Checking the original in storage…", error: false });
+    try {
+      const result = await verifyUpload(photo.id);
+      if (!mounted.current) return;
+      if (result.success) {
+        acceptedUploadChecks.current.add(photo.id);
+        setUploadNotice(photo.id, { text: "Original verified. Waiting for processing status.", error: false });
+        poller.current?.wake(true);
+        return;
+      }
+      const issue = uploadIssueForCode(result.code);
+      if (result.code === "ORIGINAL_NOT_FOUND") {
+        setUploadNotice(photo.id, { text: issue.message + " Select the original file again to continue this upload.",
+          error: true, missing: true });
+        return;
+      }
+      setUploadNotice(photo.id, { text: issue.message + " " + (issue.canRetry ? "Use Check upload to try again." : issue.action),
+        error: true });
+      if (result.code === "OPERATION_RESTRICTED") poller.current?.wake();
+    } catch {
+      if (mounted.current) setUploadNotice(photo.id, {
+        text: uploadIssueForCode("UNKNOWN_VERIFICATION_FAILURE").message + " Use Check upload to try again.", error: true,
+      });
+    } finally {
+      pendingRef.current.delete(photo.id);
+      if (mounted.current) setPending(new Set(pendingRef.current));
+    }
+  }
+
+  function reselectOriginal(photo: ProcessingPhoto, file: File) {
+    if (!uploadCheckAllowed(photo) || !uploadNotices[photo.id]?.missing) return;
+    const selection = new CustomEvent<PendingUploadSelection>(RESELECT_PENDING_UPLOAD_EVENT, {
+      cancelable: true, detail: { eventId, photoId: photo.id, file },
+    });
+    if (window.dispatchEvent(selection)) {
+      setUploadNotice(photo.id, { text: "The uploader could not queue this file. Wait for any current upload or refresh the page.",
+        error: true, missing: true });
     }
   }
 
@@ -165,6 +246,9 @@ export default function ProcessingDriver({ eventId, initialPhotos = [], initialB
             const busy = pending.has(photo.id);
             const accepted = acceptedRef.current.has(photo.id);
             const notice = messages[photo.id];
+            const uploadNotice = state === "pending" ? uploadNotices[photo.id] : undefined;
+            const uploading = activeUploads.has(photo.id);
+            const uploadAccepted = acceptedUploadChecks.current.has(photo.id);
             return <li key={photo.id} className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
                 <p className="truncate text-sm font-medium text-gray-900" title={photo.fileName}>{photo.fileName}</p>
@@ -176,10 +260,34 @@ export default function ProcessingDriver({ eventId, initialPhotos = [], initialB
                 <p className="text-xs text-gray-500">{attemptDescription(photo)}</p>
                 {photo.processingError && <p className="text-xs text-red-700">{safeProcessingError(photo.processingError, "The previous processing attempt did not finish successfully.")}</p>}
                 {notice && <p role={notice.error ? "alert" : "status"} className={`text-xs ${notice.error ? "text-red-700" : "text-blue-800"}`}>{notice.text}</p>}
+                {uploadNotice && !uploading && <p role={uploadNotice.error ? "alert" : "status"} className={`text-xs ${uploadNotice.error ? "text-red-700" : "text-blue-800"}`}>{uploadNotice.text}</p>}
               </div>
               {retryPermitted(photo, snapshot.restrictions) && <button type="button" disabled={busy || accepted || statusError} onClick={() => { void requestRetry(photo); }} aria-label={`Retry processing ${photo.fileName}`} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-md bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">
                 {busy && <Loader2 className="h-4 w-4 animate-spin" />}{busy ? "Requesting…" : accepted ? "Retry requested" : "Retry processing"}
               </button>}
+              {state === "pending" && photo.canCheckUpload && !restricted && (
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {uploading ? <p className="text-xs text-gray-600">The uploader is handling this file.</p> : <>
+                    <button type="button" disabled={busy || uploadAccepted || statusError}
+                      onClick={() => { void checkUpload(photo); }} aria-label={`Check upload for ${photo.fileName}`}
+                      className="rounded-md border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 disabled:opacity-50">
+                      {busy ? "Checking…" : uploadAccepted ? "Original verified" : "Check upload"}
+                    </button>
+                    {uploadNotice?.missing && !busy && !uploadAccepted && !statusError && (
+                      <label className="cursor-pointer rounded-md bg-blue-600 px-3 py-2 text-sm font-medium text-white focus-within:ring-2 focus-within:ring-blue-400">
+                        Select original
+                        <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only"
+                          aria-label={`Select original for ${photo.fileName}`}
+                          onChange={(event) => {
+                            const file = event.currentTarget.files?.[0];
+                            event.currentTarget.value = "";
+                            if (file) reselectOriginal(photo, file);
+                          }} />
+                      </label>
+                    )}
+                  </>}
+                </div>
+              )}
             </li>;
           })}
         </ul>}
