@@ -3,9 +3,10 @@ import { r2Client, R2_BUCKET_NAME, R2_PUBLIC_BUCKET_NAME } from "@/lib/r2";
 import { GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import sharp from "sharp";
 import type { Prisma } from "@prisma/client";
-import { processingEligibility } from "./processing-policy";
+import { processingEligibility, terminalLeaseExpired } from "./processing-policy";
 import { reconcileEventCounters } from "./event-counters";
 import { processingLog } from "./processing-dispatch";
+import { trackPerformance, type PerformanceContext } from "./performance-diagnostics";
 
 export interface ClaimedPhotoContext {
   photoId: string;
@@ -34,6 +35,20 @@ export type ProcessingResult =
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type DbClient = any;
 
+function processingTransaction<T>(
+  db: DbClient,
+  timing: ReturnType<typeof trackPerformance>,
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  timing.enter("start_transaction");
+  return db.$transaction(async (tx: Prisma.TransactionClient) => {
+    timing.enter("lock_photographer");
+    const result = await work(tx);
+    timing.enter("commit");
+    return result;
+  }, { maxWait: 15000, timeout: 30000 });
+}
+
 /**
  * Level 1-3 Serialized Claim Operation (Photographer -> Event -> Photo)
  * Checks photographer status, event blocking, sweeps expired cycle boundaries,
@@ -47,40 +62,35 @@ export async function claimPhotoProcessing(
   | { claimed: true; context: ClaimedPhotoContext }
   | { claimed: false; reason: string; code: "lost-race" | "concurrency-limit" | "terminal-sweep" }
 > {
-  // 1. Initial Parent Lookup
-  const target = await db.photo.findUnique({
-    where: { id: photoId },
-    select: {
-      id: true,
-      eventId: true,
-      fileSize: true,
-      event: {
-        select: {
-          id: true,
-          photographerId: true,
-          isBlocked: true,
-          photographer: {
-            select: { status: true },
-          },
-        },
-      },
-    },
-  });
+  const diagnosticContext: PerformanceContext = { photoId };
+  const timing = trackPerformance("processing-claim", diagnosticContext, "read_photo_event");
+  const [target]: Array<{ eventId: string; photographerId: string; isBlocked: boolean; photographerStatus: string }> =
+    await db.$queryRaw`
+      SELECT p."eventId", e."photographerId", e."isBlocked", ph."status" AS "photographerStatus"
+      FROM "Photo" p
+      JOIN "Event" e ON e."id" = p."eventId"
+      JOIN "Photographer" ph ON ph."id" = e."photographerId"
+      WHERE p."id" = ${photoId}
+    `.catch((error: unknown) => {
+      timing.failure(error);
+      throw error;
+    });
+  diagnosticContext.eventId = target?.eventId;
 
-  if (!target || target.event.photographerId !== callerPhotographerId) {
+  if (!target || target.photographerId !== callerPhotographerId) {
     throw new Error("Unauthorized or not found");
   }
 
-  if (target.event.photographer.status !== "ACTIVE") {
+  if (target.photographerStatus !== "ACTIVE") {
     throw new Error("Account is suspended");
   }
 
-  if (target.event.isBlocked) {
+  if (target.isBlocked) {
     throw new Error("Event is administratively blocked");
   }
 
   // 2. Short Serialized Claim Transaction (Photographer -> Event -> Photo)
-  return await db.$transaction(
+  return timing.run(() => processingTransaction(db, timing,
     async (tx: Prisma.TransactionClient): Promise<
       | { claimed: true; context: ClaimedPhotoContext }
       | { claimed: false; reason: string; code: "lost-race" | "concurrency-limit" | "terminal-sweep" }
@@ -89,7 +99,7 @@ export async function claimPhotoProcessing(
     const [photographer] = await tx.$queryRaw<Array<{ id: string; status: string }>>`
       SELECT "id", "status"
       FROM "Photographer"
-      WHERE "id" = ${target.event.photographerId}
+      WHERE "id" = ${target.photographerId}
       FOR UPDATE
     `;
     if (!photographer || photographer.status !== "ACTIVE") {
@@ -97,6 +107,7 @@ export async function claimPhotoProcessing(
     }
 
     // Level 2: Lock Event row FOR UPDATE
+    timing.enter("lock_event");
     const [event] = await tx.$queryRaw<Array<{ id: string; photographerId: string; isBlocked: boolean }>>`
       SELECT "id", "photographerId", "isBlocked"
       FROM "Event"
@@ -111,24 +122,23 @@ export async function claimPhotoProcessing(
     }
 
     // Level 3A: Terminal recovery at an expired three-attempt cycle boundary.
+    timing.enter("terminal_sweep");
     const swept = await tx.$executeRaw`
-      UPDATE "Photo"
+      UPDATE "Photo" p
       SET
         "status" = 'FAILED',
         "processingError" = 'Processing lease expired after retry cycle (3 attempts)',
         "processingLeaseExpiresAt" = NULL,
         "updatedAt" = CURRENT_TIMESTAMP
-      WHERE "id" = ${photoId}
-        AND "eventId" = ${event.id}
-        AND "status" = 'PROCESSING'
-        AND "processingAttempts" >= 3 AND "processingAttempts" % 3 = 0
-        AND "processingLeaseExpiresAt" IS NOT NULL
-        AND "processingLeaseExpiresAt" <= CURRENT_TIMESTAMP
+      WHERE p."id" = ${photoId}
+        AND p."eventId" = ${event.id}
+        AND ${terminalLeaseExpired()}
     `;
 
     if (swept > 0) return { claimed: false, code: "terminal-sweep", reason: "Expired cycle-boundary lease swept" };
 
     // The existing Event lock serializes this count with all claims on the event.
+    timing.enter("count_live_leases");
     const [live] = await tx.$queryRaw<Array<{ count: number }>>`
       SELECT COUNT(*)::integer AS "count" FROM "Photo"
       WHERE "eventId" = ${event.id} AND "status" = 'PROCESSING'
@@ -137,6 +147,7 @@ export async function claimPhotoProcessing(
     if (live.count >= 2) return { claimed: false, code: "concurrency-limit", reason: "Event has two live processing leases" };
 
     // Level 3B: Conditional atomic claim
+    timing.enter("claim_photo");
     const claimedRows = await tx.$queryRaw<Array<{
       id: string;
       eventId: string;
@@ -166,6 +177,7 @@ export async function claimPhotoProcessing(
     }
 
     const row = claimedRows[0];
+    diagnosticContext.claimedAttempt = row.processingAttempts;
     if (!row.originalKey) {
       throw new Error("Missing originalKey on claimed photo");
     }
@@ -181,7 +193,7 @@ export async function claimPhotoProcessing(
         leaseExpiresAt: row.processingLeaseExpiresAt,
       },
     };
-  }, { maxWait: 15000, timeout: 30000 });
+  }));
 }
 
 /**
@@ -193,7 +205,8 @@ export async function renewProcessingLease(
   context: Pick<ClaimedPhotoContext, "photoId" | "eventId" | "photographerId" | "claimedAttempt">,
   db: DbClient = defaultPrisma
 ): Promise<boolean> {
-  return await db.$transaction(async (tx: Prisma.TransactionClient): Promise<boolean> => {
+  const timing = trackPerformance("processing-renewal", context, "start_transaction");
+  return timing.run(() => processingTransaction(db, timing, async (tx): Promise<boolean> => {
     // Level 1: Lock Photographer FOR UPDATE
     const [photographer] = await tx.$queryRaw<Array<{ id: string; status: string }>>`
       SELECT "id", "status"
@@ -206,6 +219,7 @@ export async function renewProcessingLease(
     }
 
     // Level 2: Lock Event FOR UPDATE
+    timing.enter("lock_event");
     const [event] = await tx.$queryRaw<Array<{ id: string; photographerId: string; isBlocked: boolean }>>`
       SELECT "id", "photographerId", "isBlocked"
       FROM "Event"
@@ -217,6 +231,7 @@ export async function renewProcessingLease(
     }
 
     // Level 3: Conditionally renew Photo lease matching exact fencing token and unexpired lease
+    timing.enter("renew_lease");
     const renewedCount = await tx.$executeRaw`
       UPDATE "Photo"
       SET
@@ -231,7 +246,7 @@ export async function renewProcessingLease(
     `;
 
     return renewedCount > 0;
-  }, { maxWait: 15000, timeout: 30000 });
+  }));
 }
 
 /**
@@ -244,7 +259,8 @@ export async function finalizePhotoProcessing(
   data: FinalizationData,
   db: DbClient = defaultPrisma
 ): Promise<boolean> {
-  return await db.$transaction(async (tx: Prisma.TransactionClient): Promise<boolean> => {
+  const timing = trackPerformance("processing-finalization", context, "start_transaction");
+  return timing.run(() => processingTransaction(db, timing, async (tx): Promise<boolean> => {
     // Level 1: Lock Photographer FOR UPDATE
     const [photographer] = await tx.$queryRaw<Array<{ id: string; status: string }>>`
       SELECT "id", "status"
@@ -257,6 +273,7 @@ export async function finalizePhotoProcessing(
     }
 
     // Level 2: Lock Event FOR UPDATE
+    timing.enter("lock_event");
     const [event] = await tx.$queryRaw<Array<{ id: string; photographerId: string; isBlocked: boolean }>>`
       SELECT "id", "photographerId", "isBlocked"
       FROM "Event"
@@ -268,6 +285,7 @@ export async function finalizePhotoProcessing(
     }
 
     // Level 3: Atomically finalize Photo matching exact fencing token AND unexpired lease
+    timing.enter("finalize_photo");
     const finalizeCount = await tx.$executeRaw`
       UPDATE "Photo"
       SET 
@@ -291,12 +309,13 @@ export async function finalizePhotoProcessing(
     `;
 
     if (finalizeCount > 0) {
+      timing.enter("counter_reconciliation");
       await reconcileEventCounters(context.eventId, tx);
       return true;
     }
 
     return false;
-  }, { maxWait: 15000, timeout: 30000 });
+  }));
 }
 
 /**
@@ -309,20 +328,25 @@ export async function markProcessingFailed(
   errorMessage: string,
   db: DbClient = defaultPrisma
 ): Promise<number> {
-  return await db.$executeRaw`
-    UPDATE "Photo"
-    SET
-      "status" = 'FAILED',
-      "processingError" = ${errorMessage},
-      "processingLeaseExpiresAt" = NULL,
-      "updatedAt" = CURRENT_TIMESTAMP
-    WHERE "id" = ${context.photoId}
-      AND "eventId" = ${context.eventId}
-      AND "status" = 'PROCESSING'
-      AND "processingAttempts" = ${context.claimedAttempt}
-      AND "processingLeaseExpiresAt" IS NOT NULL
-      AND "processingLeaseExpiresAt" > CURRENT_TIMESTAMP
-  `;
+  const timing = trackPerformance("processing-failure-update", context, "mark_failed");
+  return timing.run(async () => {
+    const count = await db.$executeRaw`
+      UPDATE "Photo"
+      SET
+        "status" = 'FAILED',
+        "processingError" = ${errorMessage},
+        "processingLeaseExpiresAt" = NULL,
+        "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = ${context.photoId}
+        AND "eventId" = ${context.eventId}
+        AND "status" = 'PROCESSING'
+        AND "processingAttempts" = ${context.claimedAttempt}
+        AND "processingLeaseExpiresAt" IS NOT NULL
+        AND "processingLeaseExpiresAt" > CURRENT_TIMESTAMP
+    `;
+    if (count === 0) timing.problem("fence_not_current");
+    return count;
+  });
 }
 
 /**
@@ -383,6 +407,11 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
   let width = 0;
   let height = 0;
   let stage = "download";
+  const timing = trackPerformance("processing-worker", context, stage);
+  function enter(next: string) {
+    stage = next;
+    timing.enter(next);
+  }
 
   try {
     // 2. Download from private R2 with 45s I/O abort signal
@@ -403,7 +432,7 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
     originalBytes = imageBuffer.length;
 
     // 3. Process with Sharp bounded by 100MP ceiling
-    stage = "transform";
+    enter("transform");
     const sharpInstance = sharp(imageBuffer, { limitInputPixels: 100_000_000 }).rotate();
     const metadata = await sharpInstance.metadata();
     width = metadata.width || 0;
@@ -424,9 +453,10 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
     thumbBytes = thumbBuffer.length;
 
     // 4. Pre-Upload Conditional Lease Renewal Transaction via production function
-    stage = "renew";
+    enter("renew");
     const renewed = await renewProcessingLease(context, defaultPrisma);
     if (!renewed) {
+      timing.problem("lease_renewal_rejected");
       return {
         skipped: true,
         outcome: "interrupted",
@@ -439,7 +469,7 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
     const webKey = `events/${context.eventId}/web/${context.photoId}_a${context.claimedAttempt}.webp`;
     const thumbKey = `events/${context.eventId}/thumbs/${context.photoId}_a${context.claimedAttempt}.webp`;
 
-    stage = "web-upload";
+    enter("web-upload");
     await r2Client.send(
       new PutObjectCommand({
         Bucket: R2_PUBLIC_BUCKET_NAME,
@@ -450,7 +480,7 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
       { abortSignal: AbortSignal.timeout(45_000) }
     );
 
-    stage = "thumb-upload";
+    enter("thumb-upload");
     await r2Client.send(
       new PutObjectCommand({
         Bucket: R2_PUBLIC_BUCKET_NAME,
@@ -462,7 +492,7 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
     );
 
     // 6. Serialized Finalization Transaction via production function
-    stage = "finalize";
+    enter("finalize");
     const finalized = await finalizePhotoProcessing(
       context,
       {
@@ -478,6 +508,7 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
     );
 
     if (!finalized) {
+      timing.problem("finalization_rejected");
       // Safe, observable attempt-specific derivative cleanup
       await cleanupAttemptDerivatives(context, webKey, thumbKey);
       return {
@@ -487,8 +518,10 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
       };
     }
 
+    timing.success();
     return { success: true };
-  } catch {
+  } catch (error) {
+    timing.failure(error);
     const errorMessage = "Image processing failed; retry or contact the photographer";
     processingLog(`photo-processing-failed-${stage}`, context.eventId);
 
@@ -500,11 +533,13 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
 }
 
 /** Shared lock order for manual retry and status recovery; no storage operations. */
-async function lockOwnedEvent(tx: Prisma.TransactionClient, eventId: string, ownerId: string) {
+async function lockOwnedEvent(tx: Prisma.TransactionClient, eventId: string, ownerId: string,
+  enter?: (stage: "lock_event") => void) {
   const [account] = await tx.$queryRaw<Array<{ status: string }>>`
     SELECT "status" FROM "Photographer" WHERE "id" = ${ownerId} FOR UPDATE
   `;
   if (!account || account.status !== "ACTIVE") throw new Error("Account is suspended");
+  enter?.("lock_event");
   const [event] = await tx.$queryRaw<Array<{ photographerId: string; isBlocked: boolean }>>`
     SELECT "photographerId", "isBlocked" FROM "Event" WHERE "id" = ${eventId} FOR UPDATE
   `;
@@ -528,15 +563,15 @@ export async function retryExhaustedPhoto(photoId: string, ownerId: string, db: 
 }
 
 export async function sweepExpiredEventLeases(eventId: string, ownerId: string, db: DbClient = defaultPrisma) {
-  return db.$transaction(async (tx: Prisma.TransactionClient) => {
-    await lockOwnedEvent(tx, eventId, ownerId);
+  const timing = trackPerformance("processing-terminal-sweep", { eventId }, "start_transaction");
+  return timing.run(() => processingTransaction(db, timing, async (tx) => {
+    await lockOwnedEvent(tx, eventId, ownerId, timing.enter);
+    timing.enter("terminal_sweep");
     return tx.$executeRaw`
-      UPDATE "Photo" SET "status" = 'FAILED',
+      UPDATE "Photo" p SET "status" = 'FAILED',
         "processingError" = 'Processing lease expired after retry cycle (3 attempts)',
         "processingLeaseExpiresAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
-      WHERE "eventId" = ${eventId} AND "status" = 'PROCESSING'
-        AND "processingAttempts" >= 3 AND "processingAttempts" % 3 = 0
-        AND "processingLeaseExpiresAt" <= CURRENT_TIMESTAMP
+      WHERE p."eventId" = ${eventId} AND ${terminalLeaseExpired()}
     `;
-  }, { maxWait: 15000, timeout: 30000 });
+  }));
 }

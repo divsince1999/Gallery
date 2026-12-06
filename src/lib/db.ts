@@ -1,10 +1,20 @@
 import { PrismaClient } from "@prisma/client";
+import { productionDatabaseConfiguration } from "./production-database";
 
 const IMMUTABLE_AUDIT_LOG_ERROR =
   "AuditLog records are append-only and cannot be modified or deleted by application code.";
 
-function createPrismaClient() {
-  const baseClient = new PrismaClient();
+function createPrismaClient(configuration: ReturnType<typeof productionDatabaseConfiguration>) {
+  let baseClient: PrismaClient;
+  if (configuration) {
+    try {
+      baseClient = new PrismaClient({ datasourceUrl: configuration.datasourceUrl });
+    } catch {
+      throw new Error("PRODUCTION_PRISMA_INITIALIZATION_FAILED");
+    }
+  } else {
+    baseClient = new PrismaClient();
+  }
   return baseClient.$extends({
     query: {
       auditLog: {
@@ -32,8 +42,10 @@ type ExtendedPrismaClient = ReturnType<typeof createPrismaClient>;
 
 const globalForPrisma = globalThis as unknown as {
   prisma: ExtendedPrismaClient | undefined;
+  productionPrisma: ExtendedPrismaClient | undefined;
 };
 
-export const prisma = globalForPrisma.prisma ?? createPrismaClient();
-
-globalForPrisma.prisma = prisma;
+const configuration = productionDatabaseConfiguration();
+export const prisma = configuration
+  ? (globalForPrisma.productionPrisma ??= createPrismaClient(configuration))
+  : (globalForPrisma.prisma ??= createPrismaClient(configuration));

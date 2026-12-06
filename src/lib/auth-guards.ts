@@ -2,7 +2,8 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "./auth";
 import { prisma } from "./db";
 
-export type PhotographerRole = "PHOTOGRAPHER" | "ADMIN";
+export const PHOTOGRAPHER_ROLES = ["PHOTOGRAPHER", "ADMIN"] as const;
+export type PhotographerRole = (typeof PHOTOGRAPHER_ROLES)[number];
 export type AccountStatus = "ACTIVE" | "SUSPENDED";
 
 export interface AuthenticatedAccount {
@@ -30,25 +31,34 @@ export class AuthError extends Error {
 }
 
 function isPhotographerRole(role: string): role is PhotographerRole {
-  return role === "PHOTOGRAPHER" || role === "ADMIN";
+  return PHOTOGRAPHER_ROLES.some((validRole) => validRole === role);
 }
 
 function isAccountStatus(status: string): status is AccountStatus {
   return status === "ACTIVE" || status === "SUSPENDED";
 }
 
-/**
- * Resolves the authenticated account from PostgreSQL (source of truth).
- * Returns the live database record even if suspended so `/suspended` can inspect status.
- */
-export async function requireAuthenticatedUser(): Promise<AuthenticatedAccount> {
+type ObserveAuthStage = (stage: "authenticate" | "lookup_photographer") => void;
+
+/** Resolves identity only. Callers must check the live account and authorize the resource. */
+export async function requireSessionUserId(observe?: ObserveAuthStage): Promise<string> {
+  observe?.("authenticate");
   const session = await getServerSession(authOptions);
   const userId = session?.user?.id;
 
   if (!userId) {
     throw new AuthError("UNAUTHENTICATED", "Authentication required", 401);
   }
+  return userId;
+}
 
+/**
+ * Resolves the authenticated account from PostgreSQL (source of truth).
+ * Returns the live database record even if suspended so `/suspended` can inspect status.
+ */
+export async function requireAuthenticatedUser(observe?: ObserveAuthStage): Promise<AuthenticatedAccount> {
+  const userId = await requireSessionUserId(observe);
+  observe?.("lookup_photographer");
   const account = await prisma.photographer.findUnique({
     where: { id: userId },
     select: {
@@ -84,8 +94,8 @@ export async function requireAuthenticatedUser(): Promise<AuthenticatedAccount> 
 /**
  * Enforces that the caller is authenticated and currently ACTIVE in PostgreSQL.
  */
-export async function requireActivePhotographer(): Promise<AuthenticatedAccount> {
-  const account = await requireAuthenticatedUser();
+export async function requireActivePhotographer(observe?: ObserveAuthStage): Promise<AuthenticatedAccount> {
+  const account = await requireAuthenticatedUser(observe);
 
   if (account.status !== "ACTIVE") {
     throw new AuthError("ACCOUNT_SUSPENDED", "Account is suspended", 403);

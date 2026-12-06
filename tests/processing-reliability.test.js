@@ -45,6 +45,24 @@ const locks = () => [
   [/FROM "Event" .*FOR UPDATE/, [{ id: EVENT, photographerId: OWNER, isBlocked: false }]],
 ];
 const core = (db) => harness({ "src/lib/db.ts": { prisma: db } }).load("src/lib/processing.ts");
+const claimTarget = { eventId: EVENT, photographerId: OWNER, photographerStatus: "ACTIVE", isBlocked: false };
+const claimPreflight = (target = claimTarget) => [/^SELECT p\."eventId".*WHERE p\."id" = \?$/, (sql) => {
+  assert.deepEqual(sql.values, [PHOTO]);
+  assert.match(sql.text, /JOIN "Event" e ON e\."id" = p\."eventId" JOIN "Photographer" ph ON ph\."id" = e\."photographerId"/);
+  assert.doesNotMatch(sql.text, /FOR UPDATE|originalKey|fileSize/);
+  return target ? [target] : [];
+}];
+function claimDb(steps, target) {
+  const script = scriptDb([claimPreflight(target), ...steps]);
+  script.db.photo.findUnique = forbidden;
+  return script;
+}
+function assertClaimWork(script, statements, locksHeld) {
+  script.done();
+  assert.equal(script.calls.filter((call) => !call.transaction).length, statements);
+  assert.equal(script.calls.filter((call) => call.transaction).length, Number(locksHeld > 0));
+  assert.equal(script.calls.filter((call) => call.text?.includes("FOR UPDATE")).length, locksHeld);
+}
 
 test("retry metadata: monotonic cycles, exhausted boundaries, and manual retry reset position", () => {
   const { retryDetails } = harness().load("src/lib/processing-policy.ts");
@@ -75,13 +93,14 @@ test("crashed PROCESSING eligibility uses the lease rather than updatedAt", () =
   assert.equal(retryDetails({ ...photo, processingLeaseExpiresAt: new Date(11) }, 10).eligible, false);
 });
 test("claim locks photographer then event; authoritative cap refuses without increment", async () => {
-  const s = scriptDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 2 }]]]);
+  const s = claimDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 2 }]]]);
   const result = await core(s.db).claimPhotoProcessing(PHOTO, OWNER, s.db);
   assert.equal(result.claimed, false); assert.equal(result.code, "concurrency-limit"); s.done();
   assert.equal(s.calls.some((q) => q.text?.includes('+ 1')), false);
+  assertClaimWork(s, 5, 2);
 });
 test("expired attempt 4 can claim token 5 using the common eligibility fragment", async () => {
-  const s = scriptDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 1 }]],
+  const s = claimDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 1 }]],
     [/UPDATE "Photo" p/, [{ id: PHOTO, eventId: EVENT, originalKey: "key", processingAttempts: 5, processingLeaseExpiresAt: new Date(300000) }]]]);
   const h = harness({ "src/lib/db.ts": { prisma: s.db } });
   const result = await h.load("src/lib/processing.ts").claimPhotoProcessing(PHOTO, OWNER, s.db);
@@ -90,31 +109,102 @@ test("expired attempt 4 can claim token 5 using the common eligibility fragment"
   assert.ok(s.calls.at(-1).text.includes(shared));
   assert.match(s.calls.at(-1).text, /"processingAttempts" \+ 1/);
   assert.doesNotMatch(s.calls.at(-1).text, /"processingAttempts" < 3/);
+  assertClaimWork(s, 6, 2);
 });
 test("expired attempt 6 is swept before count/claim; does not increment", async () => {
-  const s = scriptDb([...locks(), [/UPDATE "Photo"/, 1]]);
+  const s = claimDb([...locks(), [/UPDATE "Photo"/, 1]]);
   const result = await core(s.db).claimPhotoProcessing(PHOTO, OWNER, s.db);
   assert.equal(result.code, "terminal-sweep"); s.done();
   assert.match(s.calls.at(-1).text, /"processingAttempts" % 3 = 0/);
   assert.match(s.calls.at(-1).text, /"processingLeaseExpiresAt" <= CURRENT_TIMESTAMP/);
   assert.doesNotMatch(s.calls.at(-1).text, /\+ 1/);
+  const common = harness().load("src/lib/processing-policy.ts").terminalLeaseExpired().sql.replace(/\s+/g, " ").trim();
+  assert.ok(s.calls.at(-1).text.includes(common));
+  assertClaimWork(s, 4, 2);
 });
-test("lost claim race returns a distinct outcome and makes no secondary claim", async () => {
-  const s = scriptDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 0 }]], [/UPDATE "Photo" p/, []]]);
+test("a moved photo or lost claim race returns a distinct outcome and makes no secondary claim", async () => {
+  const s = claimDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 0 }]], [/UPDATE "Photo" p/, (sql) => {
+    assert.match(sql.text, /p\."id" = \? AND p\."eventId" = \?/);
+    assert.deepEqual(sql.values, [PHOTO, EVENT]);
+    return [];
+  }]]);
   const result = await core(s.db).claimPhotoProcessing(PHOTO, OWNER, s.db);
-  assert.equal(result.code, "lost-race"); s.done();
+  assert.equal(result.code, "lost-race");
+  assertClaimWork(s, 6, 2);
 });
 for (const [label, target, pattern] of [
-  ["wrong owner", { eventId: EVENT, event: { photographerId: "other" } }, /Unauthorized/],
-  ["suspended", { eventId: EVENT, event: { photographerId: OWNER, photographer: { status: "SUSPENDED" } } }, /suspended/],
-  ["blocked", { eventId: EVENT, event: { photographerId: OWNER, photographer: { status: "ACTIVE" }, isBlocked: true } }, /blocked/],
+  ["missing photo", null, /Unauthorized/],
+  ["wrong owner", { ...claimTarget, photographerId: "other" }, /Unauthorized/],
+  ["suspended", { ...claimTarget, photographerStatus: "SUSPENDED" }, /suspended/],
+  ["blocked", { ...claimTarget, isBlocked: true }, /blocked/],
 ]) {
   test(`claim rejects ${label} before mutating`, async () => {
-    const s = scriptDb([], target);
+    const s = claimDb([], target);
     await assert.rejects(core(s.db).claimPhotoProcessing(PHOTO, OWNER, s.db), pattern);
-    assert.equal(s.calls.length, 0);
+    assertClaimWork(s, 1, 0);
   });
 }
+test("claim rechecks suspension, blocking and ownership after the preflight", async () => {
+  const [account, event] = locks();
+  for (const [steps, error] of [
+    [[[account[0], [{ id: OWNER, status: "SUSPENDED" }]]], /suspended/],
+    [[account, [event[0], [{ id: EVENT, photographerId: OWNER, isBlocked: true }]]], /blocked/],
+    [[account, [event[0], [{ id: EVENT, photographerId: "other", isBlocked: false }]]], /ownership/],
+  ]) {
+    const s = claimDb(steps);
+    await assert.rejects(core(s.db).claimPhotoProcessing(PHOTO, OWNER, s.db), error);
+    assertClaimWork(s, steps.length + 1, steps.length);
+  }
+});
+test("claim preflight failure retains sanitized database diagnostics and opens no transaction", async () => {
+  const failure = new Prisma.PrismaClientKnownRequestError("postgresql://private.invalid/secret private.jpg", {
+    code: "P2024", clientVersion: "5.22.0",
+  });
+  const s = scriptDb([[/^SELECT p\."eventId"/, () => { throw failure; }]]);
+  const h = harness({ "src/lib/db.ts": { prisma: s.db } });
+  await assert.rejects(h.load("src/lib/processing.ts").claimPhotoProcessing(PHOTO, OWNER, s.db), (error) => error === failure);
+  assertClaimWork(s, 1, 0);
+  const [line] = h.logs[0];
+  const { source, stage, prismaCode } = JSON.parse(line);
+  assert.deepEqual({ source, stage, prismaCode }, { source: "processing-claim", stage: "read_photo_event", prismaCode: "P2024" });
+  assert.doesNotMatch(line, /private|postgresql/);
+});
+test("claim uses the locked update's current original key and still rejects a missing key", async () => {
+  for (const originalKey of ["current-original", null]) {
+    const s = claimDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 0 }]], [/RETURNING/, [{
+      id: PHOTO, eventId: EVENT, originalKey, processingAttempts: 1, processingLeaseExpiresAt: new Date(300000),
+    }]]]);
+    const result = core(s.db).claimPhotoProcessing(PHOTO, OWNER, s.db);
+    if (originalKey) assert.equal((await result).context.originalKey, originalKey);
+    else await assert.rejects(result, /Missing originalKey/);
+    assertClaimWork(s, 6, 2);
+  }
+});
+test("two concurrent claim callers use the same parent locks and only one obtains a token", async () => {
+  let attempt = 0;
+  const transactionSteps = () => [...locks(), [/UPDATE "Photo"/, 0],
+    [/COUNT\(\*\)/, () => [{ count: attempt }]], [/RETURNING/, () => {
+      if (attempt) return [];
+      return [{ id: PHOTO, eventId: EVENT, originalKey: "key", processingAttempts: ++attempt, processingLeaseExpiresAt: new Date(300000) }];
+    }]];
+  const s = scriptDb([claimPreflight(), claimPreflight(), ...transactionSteps(), ...transactionSteps()]);
+  const transaction = s.db.$transaction;
+  let tail = Promise.resolve();
+  s.db.$transaction = (...args) => {
+    const next = tail.then(() => transaction(...args));
+    tail = next.catch(() => {});
+    return next;
+  };
+  const worker = core(s.db);
+  const outcomes = await Promise.all([worker.claimPhotoProcessing(PHOTO, OWNER, s.db), worker.claimPhotoProcessing(PHOTO, OWNER, s.db)]);
+  assert.equal(outcomes[0].context.claimedAttempt, 1);
+  assert.equal(outcomes[1].code, "lost-race");
+  assert.equal(attempt, 1);
+  assert.equal(s.calls.filter((call) => call.transaction).length, 2);
+  assert.equal(s.calls.filter((call) => call.text?.includes("FOR UPDATE")).length, 4);
+  assert.equal(s.calls.filter((call) => !call.transaction).length, 12);
+  s.done();
+});
 for (const operation of ["renewProcessingLease", "finalizePhotoProcessing", "markProcessingFailed"]) {
   test(`${operation}: stale token or expired lease leaves state/counters untouched`, async () => {
     const s = scriptDb([...(operation === "markProcessingFailed" ? [] : locks()), [/UPDATE "Photo"/, 0]]);
@@ -142,6 +232,78 @@ test("counter read rechecks ownership under lock; no counter write for another p
   const s = scriptDb([[/FROM "Event" .*FOR UPDATE/, [{ photographerId: "other" }]]]);
   const h = harness({ "src/lib/db.ts": { prisma: s.db } });
   assert.equal(await h.load("src/lib/event-counters.ts").reconcileEventCountersForRead(EVENT, OWNER), null); s.done();
+});
+test("owner counter comparison includes only READY sizes and treats missing derivative sizes as zero", () => {
+  const db = { $transaction: forbidden };
+  const { matchesReadyPhotoCounters } = harness({ "src/lib/db.ts": { prisma: db } }).load("src/lib/event-counters.ts");
+  const photos = [
+    { status: "READY", originalSizeBytes: 100n, webSizeBytes: 20n, thumbSizeBytes: 5n },
+    { status: "READY", originalSizeBytes: 75n, webSizeBytes: null, thumbSizeBytes: null },
+    { status: "PROCESSING", originalSizeBytes: 200n, webSizeBytes: null, thumbSizeBytes: null },
+  ];
+  assert.equal(matchesReadyPhotoCounters({ photoCount: 2, storageBytes: 200n }, photos), true);
+  assert.equal(matchesReadyPhotoCounters({ photoCount: 1, storageBytes: 200n }, photos), false);
+  assert.equal(matchesReadyPhotoCounters({ photoCount: 2, storageBytes: 199n }, photos), false);
+});
+test("owner counter repair locks and rechecks before repairing a historical discrepancy", async () => {
+  const current = { photoCount: 1, storageBytes: 125n };
+  const s = scriptDb([
+    [/FROM "Event" .*FOR UPDATE/, [{ photographerId: OWNER, photoCount: 2, storageBytes: 200n }]],
+    [/FROM "Photo" p WHERE p\."eventId" = \? AND p\."status" = 'READY'/, [current]],
+    [/UPDATE "Event" SET "photoCount" = \?, "storageBytes" = \?/, [current]],
+  ]);
+  const { repairOwnerEventCounters } = harness({ "src/lib/db.ts": { prisma: s.db } }).load("src/lib/event-counters.ts");
+  assert.deepEqual(await repairOwnerEventCounters(EVENT, OWNER), current);
+  assert.deepEqual(s.calls.slice(1).map(({ values }) => values), [[EVENT], [EVENT], [1, 125n, EVENT]]);
+  s.done();
+});
+test("owner counter repair avoids an UPDATE if already repaired and avoids aggregation after an ownership change", async () => {
+  const current = { photoCount: 1, storageBytes: 125n };
+  for (const owner of [OWNER, "other"]) {
+    const s = scriptDb([
+      [/FROM "Event" .*FOR UPDATE/, [{ photographerId: owner, ...current }]],
+      ...(owner === OWNER ? [[/FROM "Photo".*'READY'/, [current]]] : []),
+    ]);
+    const { repairOwnerEventCounters } = harness({ "src/lib/db.ts": { prisma: s.db } }).load("src/lib/event-counters.ts");
+    assert.deepEqual(await repairOwnerEventCounters(EVENT, OWNER), owner === OWNER ? current : null);
+    assert.equal(s.calls.some((q) => q.text?.startsWith('UPDATE "Event"')), false);
+    s.done();
+  }
+});
+test("concurrent finalization callers reconcile both READY photos through the same event lock", async () => {
+  const secondPhoto = "55555555-5555-4555-8555-555555555555";
+  const ready = new Map();
+  const totals = [];
+  const s = scriptDb([PHOTO, secondPhoto].flatMap((photoId) => [
+    ...locks(),
+    [/UPDATE "Photo"/, ({ values }) => {
+      assert.ok(values.includes(photoId));
+      ready.set(photoId, BigInt(values[4]) + BigInt(values[5]) + BigInt(values[6]));
+      return 1;
+    }],
+    [/UPDATE "Event"/, ({ values }) => {
+      assert.deepEqual(values, [EVENT]);
+      const snapshot = { photoCount: ready.size, storageBytes: [...ready.values()].reduce((a, b) => a + b, 0n) };
+      totals.push(snapshot);
+      return [snapshot];
+    }],
+  ]));
+  // Simulate transaction serialization and assert both callers use the shared lock protocol.
+  let tail = Promise.resolve();
+  const transaction = s.db.$transaction;
+  s.db.$transaction = (...args) => {
+    const running = tail.then(() => transaction(...args));
+    tail = running.catch(() => {});
+    return running;
+  };
+  const { finalizePhotoProcessing } = core(s.db);
+  assert.deepEqual(await Promise.all([
+    finalizePhotoProcessing(CONTEXT, FINAL, s.db),
+    finalizePhotoProcessing({ ...CONTEXT, photoId: secondPhoto }, { ...FINAL, originalBytes: 75 }, s.db),
+  ]), [true, true]);
+  assert.deepEqual(totals, [{ photoCount: 1, storageBytes: 125n }, { photoCount: 2, storageBytes: 225n }]);
+  assert.equal(s.calls.filter((c) => c.transaction).length, 2);
+  s.done();
 });
 for (const count of [0, 1]) {
   test(`manual retry conditional update count ${count}: preserves attempts/keys and never calls storage`, async () => {
@@ -263,12 +425,12 @@ test("verifyUpload commits PENDING -> UPLOADED before failed dispatch; duplicate
     const photo = { eventId: EVENT, status: changed ? "PENDING" : "UPLOADED", originalKey: "original",
       fileSize: 100n, mimeType: "image/jpeg", processingAttempts: 0, event: { photographerId: OWNER, isBlocked: false } };
     const findUnique = async () => photo;
-    const db = { photo: { findUnique },
+    const db = { $queryRaw: async () => [photo],
       $transaction: async (fn) => { const result = await fn({ $queryRaw: async (...args) => sqlOf(args).text.includes('FROM "Photographer"')
         ? [{ status: "ACTIVE" }] : [{ id: EVENT, photographerId: OWNER, isBlocked: false }],
         photo: { findUnique, updateMany: async (args) => { assert.equal(args.where.status, "PENDING"); assert.equal(args.data.status, "UPLOADED"); return { count: changed }; } } }); order.push("commit"); return result; } };
     const h = harness({ "src/lib/db.ts": { prisma: db },
-      "src/lib/auth-guards.ts": { requireActivePhotographer: async () => ({ id: OWNER }) },
+      "src/lib/auth-guards.ts": { requireSessionUserId: async () => OWNER, PHOTOGRAPHER_ROLES: ["PHOTOGRAPHER", "ADMIN"] },
       "src/lib/r2.ts": { r2Client: { send: async (command) => { assert.equal(command.kind, "HeadObjectCommand"); order.push("head");
         return { ContentLength: 100, ContentType: "image/jpeg" }; } } },
       "@aws-sdk/s3-request-presigner": {},
@@ -291,47 +453,282 @@ test("manual retry action authenticates, validates, calls shared retry and dispa
   await assert.rejects(action(PHOTO), /exhausted/); assert.equal(ticks, 0);
   allowed = true; assert.equal((await action(PHOTO)).success, true); assert.equal(ticks, 1);
 });
+const STATUS_NOW = 100_000;
+const statusPhoto = (status, overrides = {}) => ({
+  id: PHOTO, status, fileName: "offline.jpg", processingAttempts: 0, processingLeaseExpiresAt: null,
+  updatedAt: new Date(0), processingError: null, eligible: status === "UPLOADED",
+  terminalLeaseExpired: false, canCheckUpload: false, ...overrides,
+});
+const gate = (event = [{ isBlocked: false, needsTerminalSweep: false }]) => [/EXISTS .*FROM "Event" e/, (sql) => {
+  assert.deepEqual(sql.values, [EVENT, OWNER]);
+  assert.match(sql.text, /CASE WHEN e\."isBlocked" THEN false ELSE EXISTS/);
+  assert.match(sql.text, /p\."eventId" = e\."id"/);
+  assert.match(sql.text, /WHERE e\."id" = \? AND e\."photographerId" = \?/);
+  assert.doesNotMatch(sql.text, /FOR UPDATE/);
+  return event;
+}];
+const photoSnapshot = (rows = []) => [/SELECT p\."id".*"terminalLeaseExpired"/, (sql) => {
+  assert.deepEqual(sql.values, [EVENT]);
+  assert.match(sql.text, /p\."status" = 'PENDING' AND COALESCE\(p\."originalKey" <> '', false\) AS "canCheckUpload"/);
+  assert.match(sql.text, /AS "eligible"/);
+  assert.match(sql.text, /FROM "Photo" p WHERE p\."eventId" = \? ORDER BY p\."createdAt" ASC, p\."id" ASC$/);
+  assert.doesNotMatch(sql.text, /SELECT \*|, p\."originalKey",|FOR UPDATE/);
+  return rows;
+}];
+const terminalUpdate = (count) => [/^UPDATE "Photo" p /, (sql) => {
+  assert.deepEqual(sql.values, [EVENT]);
+  assert.match(sql.text, /"status" = 'FAILED'/);
+  assert.match(sql.text, /"processingLeaseExpiresAt" = NULL/);
+  assert.doesNotMatch(sql.text, /SET.*"processingAttempts" = /);
+  return count;
+}];
+
+function statusFixture(steps, accountStatus = "ACTIVE", { authFailure, sessionFailure, env = {} } = {}) {
+  const s = scriptDb(steps);
+  const ticks = [];
+  s.db.photographer = { findUnique: async ({ where }) => {
+    assert.equal(where.id, OWNER);
+    s.calls.push({ accountLookup: true });
+    if (authFailure) throw authFailure;
+    return { id: OWNER, role: "PHOTOGRAPHER", status: accountStatus };
+  } };
+  s.db.photo.findMany = forbidden;
+  class StatusClock extends Date { static now() { return STATUS_NOW; } }
+  const h = harness({
+    "src/lib/db.ts": { prisma: s.db },
+    "src/lib/auth.ts": { authOptions: {} },
+    "next-auth": { getServerSession: async () => {
+      if (sessionFailure) throw sessionFailure;
+      return accountStatus === null ? null : { user: { id: OWNER } };
+    } },
+    "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async (id) => { ticks.push(id); }, processingLog() {} },
+  }, env, { Date: StatusClock });
+  const { GET } = h.load("src/app/api/events/[id]/processing-status/route.ts");
+  return { ...s, ticks, h, run: (id = EVENT) => GET({}, { params: Promise.resolve({ id }) }) };
+}
+
+function assertStatusWork(s, statements, transactions = 0, lockCount = 0, updates = 0) {
+  s.done();
+  assert.equal(s.calls.filter((q) => !q.transaction).length, statements);
+  assert.equal(s.calls.filter((q) => q.transaction).length, transactions);
+  assert.equal(s.calls.filter((q) => q.text?.includes("FOR UPDATE")).length, lockCount);
+  assert.equal(s.calls.filter((q) => q.text?.startsWith('UPDATE "Photo"')).length, updates);
+}
+
 test("status uses shared SQL eligibility and preserves legacy contract plus cycle/error metadata", async () => {
-  const rows = [{ id: PHOTO, status: "FAILED", fileName: "offline.jpg", processingAttempts: 4,
-    processingLeaseExpiresAt: null, updatedAt: new Date(0), processingError: "Failed https://secret@example.invalid/?token=secret" },
-  { id: "other", status: "FAILED", processingAttempts: 6, processingLeaseExpiresAt: null, updatedAt: new Date(0) }];
-  let sql;
-  const h = harness({ "src/lib/auth-guards.ts": { requireAuthenticatedUser: async () => ({ id: OWNER, status: "ACTIVE" }) },
-    "src/lib/db.ts": { prisma: { event: { findUnique: async () => ({ photographerId: OWNER, isBlocked: false }) },
-      $queryRaw: async (...args) => { sql = sqlOf(args).text; return [{ id: PHOTO }]; }, photo: { findMany: async () => rows } } },
-    "src/lib/processing.ts": { sweepExpiredEventLeases: async () => 0 } });
-  const result = await h.load("src/app/api/events/[id]/processing-status/route.ts").GET({}, { params: Promise.resolve({ id: EVENT }) });
+  const rows = [statusPhoto("FAILED", { processingAttempts: 4, eligible: true,
+    processingError: "Failed https://secret@example.invalid/?token=secret" }),
+  statusPhoto("FAILED", { id: "other", processingAttempts: 6 })];
+  const s = statusFixture([gate(), photoSnapshot(rows)]);
+  const result = await s.run();
   assert.equal(result.status, 200); const body = await result.json();
   assert.equal(body.photosToProcess.length, 1); assert.equal(body.photosToProcess[0].retry.cycle, 2);
   assert.equal(body.stats.failedCount, 2); assert.equal(body.stats.exhaustedCount, 1); assert.equal(body.stats.queuedCount, 1);
   assert.equal(body.photos[1].retry.canManualRetry, true); assert.doesNotMatch(body.photos[0].processingError, /secret/);
-  assert.ok(sql.includes(h.load("src/lib/processing-policy.ts").processingEligibility().sql.replace(/\s+/g, " ").trim()));
+  assert.equal(Object.hasOwn(body.photos[0], "eligible"), false);
+  assert.equal(Object.hasOwn(body.photos[0], "terminalLeaseExpired"), false);
+  const shared = s.h.load("src/lib/processing-policy.ts").processingEligibility().sql.replace(/\s+/g, " ").trim();
+  assert.ok(s.calls[2].text.includes(shared));
+  assertStatusWork(s, 3);
 });
 test("status rejects unauthenticated, suspended, other-owner and blocked access before work enumeration", async () => {
-  for (const expected of [401, 403, "owner", "blocked"]) {
-    const h = harness({ "src/lib/auth-guards.ts": { requireAuthenticatedUser: async () => {
-      if (expected === 401) throw new Error("auth"); return { id: OWNER, status: expected === 403 ? "SUSPENDED" : "ACTIVE" }; } },
-    "src/lib/db.ts": { prisma: { event: { findUnique: async () => ({ photographerId: expected === "owner" ? "other" : OWNER, isBlocked: expected === "blocked" }) } } },
-    "src/lib/processing.ts": { sweepExpiredEventLeases: forbidden } });
-    const result = await h.load("src/app/api/events/[id]/processing-status/route.ts").GET({}, { params: Promise.resolve({ id: EVENT }) });
-    assert.equal(result.status, expected === "owner" ? 401 : expected === "blocked" ? 403 : expected);
+  for (const [account, eventSteps, eventId, expected, statements, restriction] of [
+    [null, [], EVENT, 401, 0],
+    ["SUSPENDED", [], EVENT, 403, 1, { suspended: true }],
+    ["ACTIVE", [], "invalid", 400, 1],
+    ["ACTIVE", [gate([])], EVENT, 401, 2],
+    ["ACTIVE", [gate([{ isBlocked: true, needsTerminalSweep: false }])], EVENT, 403, 2, { blocked: true }],
+  ]) {
+    const s = statusFixture(eventSteps, account);
+    const result = await s.run(eventId);
+    assert.equal(result.status, expected);
+    assert.deepEqual((await result.json()).restrictions, restriction);
+    assertStatusWork(s, statements);
+    assert.deepEqual(s.ticks, []);
   }
+});
+
+const sensitiveFailure = "postgresql://private.invalid/secret signed.example.invalid private.jpg";
+const prismaFailure = (code) => new Prisma.PrismaClientKnownRequestError(sensitiveFailure, {
+  code, clientVersion: "5.22.0",
+});
+
+test("status reports auth infrastructure failures as retryable HTTP 500 with sanitized stage diagnostics", async () => {
+  for (const [opts, statements, stage, category, code] of [
+    [{ authFailure: prismaFailure("P2024") }, 1, "lookup_photographer", "pool_timeout", "P2024"],
+    [{ authFailure: prismaFailure("P2028") }, 1, "lookup_photographer", "transaction_error", "P2028"],
+    [{ authFailure: prismaFailure("P9999") }, 1, "lookup_photographer", "database_error", undefined],
+    [{ sessionFailure: new Error(sensitiveFailure) }, 0, "authenticate", "unexpected_error", undefined],
+  ]) {
+    const s = statusFixture([], "ACTIVE", opts);
+    const response = await s.run();
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: "Internal Server Error" });
+    assertStatusWork(s, statements);
+    const line = s.h.logs[0][0], log = JSON.parse(line);
+    assert.equal(log.source, "processing-status");
+    assert.equal(log.stage, stage);
+    assert.equal(log.category, category);
+    assert.equal(log.prismaCode, code);
+    assert.equal(typeof log.stageWallMs, "number");
+    assert.doesNotMatch(line, /private|signed\.example|P9999/);
+  }
+});
+
+test("a failed status snapshot reports a generic retryable server error without a sweep or handoff", async () => {
+  const s = statusFixture([gate(), [/AS "eligible"/, () => { throw prismaFailure("P2024"); }]]);
+  const response = await s.run();
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: "Internal Server Error" });
+  assert.deepEqual(s.ticks, []);
+  assertStatusWork(s, 3);
+  const [line] = s.h.logs[0];
+  assert.equal(JSON.parse(line).stage, "photo_snapshot");
+  assert.equal(JSON.parse(line).prismaCode, "P2024");
+  assert.doesNotMatch(line, /private|signed\.example/);
+});
+
+test("successful status stage timings require explicit development opt-in", async () => {
+  for (const [env, logged] of [
+    [{ NODE_ENV: "development", GALLERY_PERFORMANCE_TIMINGS: "1" }, true],
+    [{ NODE_ENV: "development" }, false],
+    [{ NODE_ENV: "production", GALLERY_PERFORMANCE_TIMINGS: "1" }, false],
+  ]) {
+    const s = statusFixture([gate(), photoSnapshot()], "ACTIVE", { env });
+    assert.equal((await s.run()).status, 200);
+    assertStatusWork(s, 3);
+    assert.equal(s.h.logs.length, Number(logged));
+    if (logged) assert.deepEqual(Object.keys(JSON.parse(s.h.logs[0][0]).stagesWallMs),
+      ["authenticate", "lookup_photographer", "event_lookup", "photo_snapshot"]);
+  }
+});
+
+test("worker lock and fenced failure update errors keep photo and attempt context and rethrow safely", async () => {
+  const p2028 = prismaFailure("P2028"), p2024 = prismaFailure("P2024");
+  const s = scriptDb([[/FROM "Photographer" .*FOR UPDATE/, () => { throw p2028; }],
+    [/UPDATE "Photo"/, () => { throw p2024; }]]);
+  const h = harness({ "src/lib/db.ts": { prisma: s.db } });
+  const worker = h.load("src/lib/processing.ts");
+  await assert.rejects(worker.finalizePhotoProcessing(CONTEXT, FINAL, s.db), (error) => error === p2028);
+  await assert.rejects(worker.markProcessingFailed(CONTEXT, sensitiveFailure, s.db), (error) => error === p2024);
+  s.done();
+  assert.equal(s.calls.filter((call) => call.transaction).length, 1);
+  assert.doesNotMatch(JSON.stringify(h.logs), /private|signed\.example/);
+  const entries = h.logs.map(([line]) => JSON.parse(line));
+  assert.deepEqual(entries.map(({ source, stage, prismaCode, eventId, photoId, attempt }) =>
+    [source, stage, prismaCode, eventId, photoId, attempt]), [
+    ["processing-finalization", "lock_photographer", "P2028", EVENT, PHOTO, 4],
+    ["processing-failure-update", "mark_failed", "P2024", EVENT, PHOTO, 4],
+  ]);
 });
 test("status cap counts live leases only; legacy null leases stay visible but are never offered for reclaim", async () => {
   for (const live of [false, true]) {
-    const leases = ["legacy-one", "legacy-two"].map((id) => ({ id, status: "PROCESSING", processingAttempts: 1,
-      processingLeaseExpiresAt: live ? new Date(Date.now() + 300000) : null, updatedAt: new Date(0) }));
-    const h = harness({ "src/lib/auth-guards.ts": { requireAuthenticatedUser: async () => ({ id: OWNER, status: "ACTIVE" }) },
-      "src/lib/db.ts": { prisma: { event: { findUnique: async () => ({ photographerId: OWNER, isBlocked: false }) },
-        $queryRaw: async () => [{ id: PHOTO }], photo: { findMany: async () => [...leases,
-          { id: PHOTO, status: "UPLOADED", processingAttempts: 0, processingLeaseExpiresAt: null, updatedAt: new Date(0) }] } } },
-      "src/lib/processing.ts": { sweepExpiredEventLeases: async () => 0 } });
-    const response = await h.load("src/app/api/events/[id]/processing-status/route.ts").GET({}, { params: Promise.resolve({ id: EVENT }) });
+    const leases = ["legacy-one", "legacy-two"].map((id) => statusPhoto("PROCESSING", { id, processingAttempts: 1,
+      processingLeaseExpiresAt: live ? new Date(STATUS_NOW + 300000) : null }));
+    const s = statusFixture([gate(), photoSnapshot([...leases, statusPhoto("UPLOADED")])]);
+    const response = await s.run();
     const body = await response.json();
     assert.equal(body.stats.processingCount, 2); assert.equal(body.stats.liveProcessingCount, live ? 2 : 0);
     assert.equal(body.photosToProcess.length, live ? 0 : 1);
     assert.equal(body.photos.slice(0, 2).every((photo) => photo.retry.eligible === false), true);
+    assertStatusWork(s, 3);
   }
+});
+
+test("empty, READY, PENDING, and valid live terminal-attempt leases use the three-read status path", async () => {
+  for (const [photos, ready, pending, live] of [
+    [[], 0, 0, 0],
+    [[statusPhoto("READY")], 1, 0, 0],
+    [[statusPhoto("PENDING", { canCheckUpload: true }), statusPhoto("PENDING", { id: "legacy" })], 0, 2, 0],
+    [[statusPhoto("PROCESSING", { processingAttempts: 3, processingLeaseExpiresAt: new Date(STATUS_NOW + 1) })], 0, 0, 1],
+  ]) {
+    const s = statusFixture([gate(), photoSnapshot(photos)]);
+    const response = await s.run();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    const body = await response.json();
+    assert.deepEqual(Object.keys(body), ["photosToProcess", "photos", "restrictions", "stats"]);
+    assert.deepEqual(body.stats, { pendingCount: pending, processingCount: live, liveProcessingCount: live,
+      readyCount: ready, failedCount: 0, queuedCount: 0, exhaustedCount: 0 });
+    assert.deepEqual(body.restrictions, { blocked: false, suspended: false });
+    if (pending) assert.deepEqual(body.photos.map((photo) => photo.canCheckUpload), [true, false]);
+    assert.doesNotMatch(JSON.stringify(body), /private-key|terminalLeaseExpired|needsTerminalSweep/);
+    assert.deepEqual(s.ticks, []);
+    assertStatusWork(s, 3);
+  }
+});
+
+test("expired nonterminal lease stays eligible for owner recovery with three reads", async () => {
+  const s = statusFixture([gate(), photoSnapshot([
+    statusPhoto("PROCESSING", { processingAttempts: 4, processingLeaseExpiresAt: new Date(STATUS_NOW), eligible: true }),
+  ])]);
+  const body = await (await s.run()).json();
+  assert.equal(body.photosToProcess[0].id, PHOTO);
+  assert.equal(body.photos[0].retry.terminalRecoveryPending, false);
+  assert.equal(body.stats.queuedCount, 1);
+  assert.deepEqual(s.ticks, []);
+  assertStatusWork(s, 3);
+});
+
+test("terminal expiry uses the same database-clock predicate for the gate, eligibility and locked sweep", async () => {
+  const s = statusFixture([gate([{ isBlocked: false, needsTerminalSweep: true }]), ...locks(),
+    terminalUpdate(1), photoSnapshot([statusPhoto("FAILED", { processingAttempts: 6 }),
+      statusPhoto("UPLOADED", { id: "queued" })])]);
+  const response = await s.run();
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.deepEqual(s.ticks, [EVENT]);
+  assert.equal(body.photos[0].retry.canManualRetry, true);
+  assert.equal(body.stats.exhaustedCount, 1);
+  assert.deepEqual(body.photosToProcess.map(({ id }) => id), ["queued"]);
+  const predicate = s.h.load("src/lib/processing-policy.ts").terminalLeaseExpired().sql.replace(/\s+/g, " ").trim();
+  assert.match(predicate, /"processingAttempts" >= 3 AND p\."processingAttempts" % 3 = 0/);
+  assert.match(predicate, /"processingLeaseExpiresAt" IS NOT NULL/);
+  assert.match(predicate, /"processingLeaseExpiresAt" <= CURRENT_TIMESTAMP/);
+  assert.ok([s.calls[1], s.calls[5], s.calls[6]].every(({ text }) => text.includes(predicate)));
+  assert.deepEqual({ ...s.calls[2].transaction }, { maxWait: 15000, timeout: 30000 });
+  assertStatusWork(s, 6, 1, 2, 1);
+});
+
+test("terminal candidate can disappear before the locked update without dispatching a tick", async () => {
+  const s = statusFixture([gate([{ isBlocked: false, needsTerminalSweep: true }]), ...locks(), terminalUpdate(0),
+    photoSnapshot([statusPhoto("READY"), statusPhoto("UPLOADED", { id: "queued" })])]);
+  assert.equal((await s.run()).status, 200);
+  assert.deepEqual(s.ticks, []);
+  assertStatusWork(s, 6, 1, 2, 1);
+});
+
+test("expiry after a negative gate is swept during the same request and the candidate list is refreshed", async () => {
+  const s = statusFixture([gate(), photoSnapshot([statusPhoto("PROCESSING", {
+    processingAttempts: 3, processingLeaseExpiresAt: new Date(STATUS_NOW), terminalLeaseExpired: true, eligible: true,
+  })]), ...locks(), terminalUpdate(1), photoSnapshot([statusPhoto("FAILED", { processingAttempts: 3 })])]);
+  const body = await (await s.run()).json();
+  assert.equal(body.stats.queuedCount, 0);
+  assert.equal(body.stats.exhaustedCount, 1);
+  assert.deepEqual(body.photosToProcess, []);
+  assert.deepEqual(s.ticks, []);
+  assertStatusWork(s, 7, 1, 2, 1);
+});
+
+test("expiry after the snapshot keeps the browser polling on its existing schedule", async () => {
+  for (const offset of [-1, 1]) {
+    const s = statusFixture([gate(), photoSnapshot([statusPhoto("PROCESSING",
+      { processingAttempts: 3, processingLeaseExpiresAt: new Date(STATUS_NOW + offset) })])]);
+    const body = await (await s.run()).json();
+    assert.deepEqual(body.photosToProcess, []);
+    const { processingPollDelay } = s.h.load("src/lib/processing-status.ts");
+    assert.equal(processingPollDelay(body), 5000);
+    assertStatusWork(s, 3);
+  }
+});
+
+test("sweep gate does not bypass current event restrictions under lock", async () => {
+  const [accountLock, eventLock] = locks();
+  const s = statusFixture([gate([{ isBlocked: false, needsTerminalSweep: true }]), accountLock,
+    [eventLock[0], [{ photographerId: OWNER, isBlocked: true }]]]);
+  assert.equal((await s.run()).status, 500);
+  assert.deepEqual(s.ticks, []);
+  assertStatusWork(s, 4, 1, 2, 0);
 });
 for (const result of [{ success: true }, { success: false, error: "safe failure" },
   { skipped: true, reason: "race", outcome: "lost-race" }, { skipped: true, reason: "full", outcome: "concurrency-limit" },
@@ -351,7 +748,7 @@ for (const result of [{ success: true }, { success: false, error: "safe failure"
   });
 }
 test("existing Sharp/R2 pipeline: one claim, exact transforms, attempt keys and 45s I/O deadlines", async () => {
-  const s = scriptDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 0 }]],
+  const s = claimDb([...locks(), [/UPDATE "Photo"/, 0], [/COUNT\(\*\)/, [{ count: 0 }]],
     [/UPDATE "Photo" p/, [{ id: PHOTO, eventId: EVENT, originalKey: "original", processingAttempts: 4, processingLeaseExpiresAt: new Date(Date.now() + 300000) }]],
     ...locks(), [/UPDATE "Photo"/, 1], ...locks(), [/UPDATE "Photo"/, 1], [/UPDATE "Event"/, [{ photoCount: 1, storageBytes: 125n }]]]);
   const transforms = [], objects = [];
@@ -400,17 +797,26 @@ test("integration runner fails closed before clients load, without opt-in or wit
     assert.doesNotMatch(result.stdout + result.stderr, /dummy|postgresql:\/\//);
   }
 });
-test("authorized detail pages reconcile before rendering; admin renders fresh counters and owner page triggers recovery", async () => {
-  for (const admin of [false, true]) {
+test("owner detail reads matching stored counters and still triggers recovery; repair remains available to owner and admin", async () => {
+  for (const [admin, mismatch, blocked] of [[false, false, false], [false, false, true], [false, true, false], [true, true, false]]) {
     const event = { id: EVENT, photographerId: OWNER, isBlocked: false, name: "Offline", photos: [],
       photographer: { id: OWNER, status: "ACTIVE", name: "Owner", email: "offline@example.invalid" },
-      photoCount: 999, storageBytes: 999n, date: new Date(0), createdAt: new Date(0), status: "DRAFT", publicId: "offline" };
+      photoCount: mismatch ? 999 : 0, storageBytes: mismatch ? 999n : 0n,
+      date: new Date(0), createdAt: new Date(0), status: "DRAFT", publicId: "offline" };
+    event.isBlocked = blocked;
     const order = [];
+    const { matchesReadyPhotoCounters } = harness().load("src/lib/event-counters.ts");
     const jsx = (type, props) => ({ type: typeof type === "function" ? "component" : type, props });
     const h = harness({ "src/lib/auth-guards.ts": { requireActivePhotographer: async () => { order.push("auth"); return { id: OWNER }; }, requireAdmin: async () => { order.push("auth"); } },
-      "src/lib/db.ts": { prisma: { event: { findUnique: async () => { order.push("read"); return event; } }, photo: { count: async () => 0 }, auditLog: { findMany: async () => [] } } },
-      "src/lib/event-counters.ts": { reconcileEventCountersForRead: async (id, owner) => {
-        assert.equal(id, EVENT); assert.equal(owner, admin ? undefined : OWNER); order.push("reconcile"); return { photoCount: 7, storageBytes: 2097152n }; } },
+      "src/lib/db.ts": { prisma: { event: { findUnique: async () => { order.push("read"); return event; } },
+        $transaction: forbidden, $queryRaw: forbidden, photo: { count: async () => 0 }, auditLog: { findMany: async () => [] } } },
+      "src/lib/event-counters.ts": { matchesReadyPhotoCounters,
+        repairOwnerEventCounters: async (id, owner) => {
+          assert.equal(id, EVENT); assert.equal(owner, OWNER); order.push("repair"); return { photoCount: 0, storageBytes: 0n };
+        },
+        reconcileEventCountersForRead: async (id, owner) => {
+          assert.equal(id, EVENT); assert.equal(owner, undefined); order.push("reconcile"); return { photoCount: 7, storageBytes: 2097152n };
+        } },
       "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async () => { order.push("tick"); return { accepted: true }; } },
       "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" }, "next/navigation": { notFound: forbidden },
       "next/link": "link", "lucide-react": new Proxy({}, { get: () => "icon" }),
@@ -418,12 +824,16 @@ test("authorized detail pages reconcile before rendering; admin renders fresh co
     });
     const page = h.load(admin ? "src/app/admin/events/[id]/page.tsx" : "src/app/dashboard/events/[id]/page.tsx").default;
     const tree = await page({ params: Promise.resolve({ id: EVENT }), searchParams: Promise.resolve({}) });
-    assert.equal(order[0], "auth"); assert.ok(order.indexOf("read") < order.indexOf("reconcile"));
-    assert.equal(event.photoCount, 7); assert.equal(event.storageBytes, 2097152n);
     if (admin) {
+      assert.deepEqual(order, ["auth", "read", "reconcile"]);
+      assert.equal(event.photoCount, 7); assert.equal(event.storageBytes, 2097152n);
       const serialized = JSON.stringify(tree, (_, value) => typeof value === "bigint" ? value.toString() : value);
       assert.match(serialized, /"children":7/); assert.match(serialized, /2\.00 MB/);
       assert.equal(order.includes("tick"), false);
-    } else assert.equal(order.at(-1), "tick");
+    } else {
+      assert.deepEqual(order, ["auth", "read", ...(mismatch ? ["repair"] : []), ...(blocked ? [] : ["tick"])]);
+      assert.equal(event.photoCount, 0);
+      assert.equal(event.storageBytes, 0n);
+    }
   }
 });

@@ -1,17 +1,18 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "./db";
+import { safePrismaCode, trackPerformance } from "./performance-diagnostics";
 import { UPLOAD_TRANSACTION_OPTIONS } from "./upload-timeouts";
 
-type UploadStage = "authenticate" | "validate" | "start_transaction" | "lock_account_event"
-  | "lock_upload_identity" | "insert_pending" | "read_photo" | "assign_original_key" | "sign"
-  | "head_original" | "transition_uploaded" | "commit" | "dispatch_processing";
-type UploadTransaction = Pick<typeof prisma, "$queryRaw" | "$executeRaw" | "photo">;
+type UploadStage = "authenticate" | "lookup_photographer" | "validate" | "start_transaction" | "lock_photographer" | "lock_event"
+  | "insert_pending" | "read_photo" | "assign_original_key" | "sign"
+  | "lookup_verification_target" | "head_original" | "transition_uploaded" | "read_verification_fallback"
+  | "commit" | "dispatch_processing";
+type UploadTransaction = Pick<typeof prisma, "$queryRaw" | "photo">;
 
 export function classifyUploadError(error: unknown, stage: UploadStage, transactionDeadlineReached = false) {
   const known = error instanceof Prisma.PrismaClientKnownRequestError;
   const initialization = error instanceof Prisma.PrismaClientInitializationError;
-  const code = known ? error.code : initialization ? error.errorCode : undefined;
-  const prismaCode = code && /^P\d{4}$/.test(code) ? code : undefined;
+  const prismaCode = safePrismaCode(error);
   if (stage === "sign") return { category: "signing_error", prismaCode, retryable: false };
 
   if (prismaCode === "P1001" || prismaCode === "P1017") {
@@ -51,6 +52,7 @@ type DiagnosticContext = { eventId?: string; photoId?: string; explicitRetry?: b
 type DiagnosticOutcome = { category: string; retryable: boolean; prismaCode?: string; sqlState?: string; outcome?: string };
 
 export function trackUploadAction(source: "upload-registration" | "upload-verification", context: DiagnosticContext) {
+  const performance = trackPerformance(source, context, "authenticate");
   const startedAt = Date.now();
   let stage: UploadStage = "authenticate";
   let stageStartedAt = startedAt;
@@ -59,6 +61,7 @@ export function trackUploadAction(source: "upload-registration" | "upload-verifi
   let transactionFinishedAt: number | undefined;
 
   function enter(next: UploadStage) {
+    performance.enter(next);
     stage = next;
     stageStartedAt = Date.now();
   }
@@ -100,5 +103,5 @@ export function trackUploadAction(source: "upload-registration" | "upload-verifi
     return failure.retryable;
   }
 
-  return { enter, transaction, logFailure, logException };
+  return { enter, transaction, logFailure, logException, success: performance.success };
 }

@@ -1,5 +1,5 @@
 import { dispatchProcessingTick } from "@/lib/processing-dispatch";
-import { reconcileEventCountersForRead } from "@/lib/event-counters";
+import { matchesReadyPhotoCounters, repairOwnerEventCounters } from "@/lib/event-counters";
 import { safeProcessingError } from "@/lib/processing-status";
 import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
@@ -37,6 +37,9 @@ export default async function EventDetailsPage({
           processingLeaseExpiresAt: true,
           processingError: true,
           updatedAt: true,
+          originalSizeBytes: true,
+          webSizeBytes: true,
+          thumbSizeBytes: true,
         },
       },
     },
@@ -47,9 +50,11 @@ export default async function EventDetailsPage({
     notFound(); // Important: we return 404 to avoid leaking existence of other users' events
   }
 
-  const counters = await reconcileEventCountersForRead(id, account.id);
-  if (!counters) notFound();
-  Object.assign(event, counters);
+  if (!matchesReadyPhotoCounters(event, event.photos)) {
+    const counters = await repairOwnerEventCounters(id, account.id);
+    if (!counters) notFound();
+    Object.assign(event, counters);
+  }
   if (!event.isBlocked) await dispatchProcessingTick(id);
   // Request-scoped RSC data: auth above consumes request headers. A serialized
   // observation time keeps initial client hydration deterministic at lease boundaries.

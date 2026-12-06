@@ -14,9 +14,8 @@ const HEAD = { ContentLength: FILE.size, ContentType: FILE.type };
 const ACTIONS = "src/app/dashboard/events/[id]/actions.ts";
 const RESTRICTED = "OPERATION_RESTRICTED";
 
-class AuthError extends Error {}
-
-function setup({ photo: overrides, accountId = OWNER, blocked = false, authError, head = async () => HEAD,
+function setup({ photo: overrides, accountId = OWNER, blocked = false, signedIn = true, accountStatus = "ACTIVE",
+  accountRole = "PHOTOGRAPHER", head = async () => HEAD, lookupFailure, forceZeroRows = false,
   transactionFailure, globals } = {}) {
   const photo = {
     id: PHOTO, eventId: EVENT, originalKey: KEY, fileName: FILE.name, fileSize: BigInt(FILE.size),
@@ -24,7 +23,7 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, authError
     ...overrides,
   };
   const event = { photographerId: OWNER, isBlocked: blocked };
-  const observer = { steps: [], heads: 0, ticks: 0, signs: 0, updates: 0, lockStatus: "ACTIVE" };
+  const observer = { steps: [], statements: [], heads: 0, ticks: 0, signs: 0, updates: 0, lockStatus: accountStatus };
   let locked = false;
   let tail = Promise.resolve();
   const tx = {
@@ -32,24 +31,34 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, authError
       assert.equal(locked, true);
       const sql = parts.join("?");
       if (sql.includes('FROM "Photographer"')) {
+        observer.statements.push("lock photographer");
         observer.steps.push("photographer lock");
         return [{ status: observer.lockStatus }];
       }
       assert.match(sql, /FROM "Event"/);
+      observer.statements.push("lock event");
       observer.steps.push("event lock");
       transactionFailure?.("lock");
       return [event];
     },
     $executeRaw: forbidden,
     photo: {
-      findUnique: async ({ where }) => where.id === PHOTO ? { ...photo } : null,
+      findUnique: async ({ where, select }) => {
+        observer.statements.push("read photo under lock");
+        assert.equal(locked, true);
+        if (select) assert.deepEqual(Object.keys(select).sort(),
+          ["eventId", "fileName", "fileSize", "mimeType", "originalKey", "processingAttempts", "status"]);
+        return where.id === PHOTO ? { ...photo } : null;
+      },
       async updateMany({ where, data }) {
+        observer.statements.push("guarded UPDATE");
         assert.equal(locked, true);
         assert.equal(where.id, PHOTO);
         assert.equal(where.eventId, EVENT);
         assert.equal(where.status, "PENDING");
+        assert.deepEqual(Object.keys(where).sort(), ["eventId", "fileName", "fileSize", "id", "mimeType", "originalKey", "status"]);
         assert.deepEqual({ ...data }, { status: "UPLOADED" });
-        if (photo.status !== "PENDING") return { count: 0 };
+        if (forceZeroRows || !Object.entries(where).every(([field, expected]) => photo[field] === expected)) return { count: 0 };
         photo.status = data.status;
         observer.updates++;
         observer.steps.push("transition");
@@ -64,7 +73,20 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, authError
     },
   };
   const db = {
-    photo: { findUnique: async ({ where }) => where.id === PHOTO ? { ...photo, event: { ...event } } : null },
+    photographer: { findUnique: async () => ({ id: accountId, role: accountRole, status: accountStatus }) },
+    photo: { findUnique: forbidden },
+    async $queryRaw(parts, ...bindings) {
+      assert.equal(locked, false);
+      observer.statements.push("scoped lookup");
+      const query = Prisma.sql(parts, ...bindings);
+      assert.deepEqual(query.values, [PHOTO, accountId, "PHOTOGRAPHER", "ADMIN"]);
+      assert.match(query.sql, /JOIN "Event" e ON e\."id" = p\."eventId"\s+JOIN "Photographer" ph ON ph\."id" = e\."photographerId"/);
+      assert.match(query.sql, /p\."id" = \? AND ph\."id" = \?\s+AND ph\."status" = 'ACTIVE' AND ph\."role" IN \(\?,\?\)\s+AND NOT e\."isBlocked"/);
+      assert.doesNotMatch(query.sql, /email|password|SELECT \*/i);
+      if (lookupFailure) throw lookupFailure;
+      return photo.eventId === EVENT && accountId === event.photographerId && !event.isBlocked && accountStatus === "ACTIVE" &&
+        ["PHOTOGRAPHER", "ADMIN"].includes(accountRole) ? [{ ...photo }] : [];
+    },
     $transaction(work, options) {
       assert.deepEqual({ ...options }, { maxWait: 5000, timeout: 15000 });
       const task = tail.then(async () => {
@@ -85,13 +107,8 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, authError
   };
   const h = harness({
     "src/lib/db.ts": { prisma: db },
-    "src/lib/auth-guards.ts": {
-      AuthError,
-      requireActivePhotographer: async () => {
-        if (authError) throw authError;
-        return { id: accountId };
-      },
-    },
+    "src/lib/auth.ts": { authOptions: {} },
+    "next-auth": { getServerSession: async () => signedIn ? { user: { id: accountId } } : null },
     "src/lib/r2.ts": { R2_BUCKET_NAME: "offline-originals", r2Client: {
       async send(command, { abortSignal }) {
         assert.equal(locked, false);
@@ -132,7 +149,24 @@ test("verified metadata allows one PENDING transition before handoff", async () 
   assert.equal(s.photo.processingAttempts, 0);
   assert.equal(s.photo.originalKey, KEY);
   assert.deepEqual(s.observer.steps, ["head", "photographer lock", "event lock", "transition", "commit"]);
+  assert.deepEqual(s.observer.statements, ["scoped lookup", "lock photographer", "lock event", "guarded UPDATE"]);
   assert.equal(s.observer.ticks, 1);
+});
+
+test("opt-in verification timings distinguish HEAD, pool acquisition, parent locks and transition without logging the original", async () => {
+  const s = setup({ globals: { process: { env: { NODE_ENV: "development", GALLERY_PERFORMANCE_TIMINGS: "1" } } } });
+  assert.equal((await s.verifyUpload(PHOTO)).code, "NEWLY_VERIFIED");
+  assert.equal(s.logs.length, 1);
+  const entry = s.logs[0][0];
+  const log = JSON.parse(entry);
+  assert.equal(log.source, "upload-verification");
+  assert.equal(log.category, "complete");
+  for (const stage of ["lookup_verification_target", "head_original", "start_transaction", "lock_photographer", "lock_event", "transition_uploaded", "commit", "dispatch_processing"]) {
+    assert.ok(log.stagesWallMs[stage] >= 0, stage);
+  }
+  assert.equal(Object.hasOwn(log.stagesWallMs, "read_verification_fallback"), false);
+  assert.ok(!entry.includes(KEY));
+  assert.ok(!entry.includes(FILE.name));
 });
 
 test("repeat verification and retry registration recover a lost success response without storage or writes", async () => {
@@ -183,7 +217,7 @@ test("verification classifies Prisma 5.22 expiry and a retry verifies the same o
   assert.equal(s.photo.status, "PENDING");
   const log = JSON.parse(s.logs[0][0]);
   assert.equal(log.source, "upload-verification");
-  assert.equal(log.stage, "lock_account_event");
+  assert.equal(log.stage, "lock_event");
   assert.equal(log.prismaCode, "P2028");
   assert.equal(log.category, "transaction_expired");
   assert.equal(log.photoId, PHOTO);
@@ -321,13 +355,16 @@ test("two verification requests can HEAD together but only one commits and sends
   assert.equal(s.observer.heads, 2);
   assert.equal(s.observer.updates, 1);
   assert.equal(s.observer.ticks, 1);
+  assert.equal(s.observer.statements.filter((stage) => stage === "guarded UPDATE").length, 2);
+  assert.equal(s.observer.statements.filter((stage) => stage === "read photo under lock").length, 1);
 });
 
 test("unauthorized, suspended or blocked callers cannot acknowledge or retry an existing upload", async () => {
-  for (const options of [{ accountId: OTHER }, { blocked: true }, { authError: new AuthError() }]) {
+  for (const options of [{ accountId: OTHER }, { blocked: true }, { signedIn: false }, { accountStatus: "SUSPENDED" }, { accountRole: "INVALID" }]) {
     for (const status of ["PENDING", "READY"]) {
       const s = setup({ ...options, photo: { status } });
       assert.equal((await s.verifyUpload(PHOTO)).code, RESTRICTED);
+      assert.deepEqual(s.observer.statements, options.signedIn === false ? [] : ["scoped lookup"]);
       assert.equal((await s.generateUploadUrl(EVENT, FILE, PHOTO)).code, RESTRICTED);
       assert.equal(s.observer.heads + s.observer.updates + s.observer.signs + s.observer.ticks, 0);
     }
@@ -341,13 +378,45 @@ test("verification rechecks account, event and registered metadata after HEAD", 
   for (const [mutate, expected] of [
     [({ event }) => { event.isBlocked = true; }, RESTRICTED],
     [({ observer }) => { observer.lockStatus = "SUSPENDED"; }, RESTRICTED],
+    [({ event }) => { event.photographerId = OTHER; }, RESTRICTED],
+    [({ photo }) => { photo.eventId = OTHER; }, RESTRICTED],
+    [({ photo }) => { photo.originalKey = "different-key"; }, "INVALID_PHOTO_STATE"],
     [({ photo }) => { photo.fileSize += 1n; }, "INVALID_PHOTO_STATE"],
+    [({ photo }) => { photo.mimeType = "image/png"; }, "INVALID_PHOTO_STATE"],
+    [({ photo }) => { photo.fileName = "different.jpg"; }, "INVALID_PHOTO_STATE"],
   ]) {
     const s = setup({ head: async (context) => { mutate(context); return HEAD; } });
     assert.equal((await s.verifyUpload(PHOTO)).code, expected);
     assert.equal(s.photo.status, "PENDING");
     assert.equal(s.observer.updates + s.observer.ticks, 0);
   }
+});
+
+test("zero-row transition rechecks the photo and never acknowledges an unchanged pending row", async () => {
+  const s = setup({ forceZeroRows: true });
+  assert.equal((await s.verifyUpload(PHOTO)).code, "UNKNOWN_VERIFICATION_FAILURE");
+  assert.deepEqual(s.observer.statements, ["scoped lookup", "lock photographer", "lock event", "guarded UPDATE", "read photo under lock"]);
+  assert.equal(s.observer.updates + s.observer.ticks, 0);
+});
+
+test("locked fallback retains the caller's retry metadata mismatch classification", async () => {
+  const s = setup({ head: async ({ photo }) => { photo.fileName = "different.jpg"; return HEAD; } });
+  assert.equal((await s.verifyUpload(PHOTO, { fileMetadata: FILE })).code, "RETRY_METADATA_MISMATCH");
+  assert.deepEqual(s.observer.statements, ["scoped lookup", "lock photographer", "lock event", "guarded UPDATE", "read photo under lock"]);
+  assert.equal(s.observer.updates + s.observer.ticks, 0);
+});
+
+test("a temporary database lookup failure is retryable and never reaches HEAD or logs the exception", async () => {
+  const s = setup({ lookupFailure: new Prisma.PrismaClientKnownRequestError("private.jpg https://signed.example.invalid", {
+    code: "P2024", clientVersion: "5.22.0",
+  }) });
+  assert.equal((await s.verifyUpload(PHOTO)).code, "TEMPORARY_VERIFICATION_FAILURE");
+  assert.deepEqual(s.observer.statements, ["scoped lookup"]);
+  assert.equal(s.observer.heads, 0);
+  const [line] = s.logs[0];
+  assert.equal(JSON.parse(line).stage, "lookup_verification_target");
+  assert.equal(JSON.parse(line).prismaCode, "P2024");
+  assert.doesNotMatch(line, /private\.jpg|signed\.example/);
 });
 
 test("conditional PUT conflict requires matching storage metadata even for already-verified rows", async () => {
@@ -377,6 +446,20 @@ test("conflict verification still fails when another request advanced the row be
   assert.equal(result.code, "ORIGINAL_METADATA_MISMATCH");
   assert.equal(s.observer.heads, 1);
   assert.equal(s.observer.updates + s.observer.ticks, 0);
+});
+
+test("strict conflict verification can transition PENDING only while the HEAD-checked original is still registered", async () => {
+  for (const changeKey of [false, true]) {
+    const s = setup({ head: async ({ photo }) => {
+      if (changeKey) photo.originalKey = "different-key";
+      return HEAD;
+    } });
+    const result = await s.verifyUpload(PHOTO, { checkStoredOriginal: true, fileMetadata: FILE });
+    assert.equal(result.code, changeKey ? "INVALID_PHOTO_STATE" : "NEWLY_VERIFIED");
+    assert.equal(s.observer.heads, 1);
+    assert.equal(s.observer.updates, changeKey ? 0 : 1);
+    assert.equal(s.observer.ticks, changeKey ? 0 : 1);
+  }
 });
 
 test("retry metadata mismatch is rejected before acknowledging an already-verified photo", async () => {

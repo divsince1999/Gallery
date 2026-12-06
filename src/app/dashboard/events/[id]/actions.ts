@@ -1,6 +1,6 @@
 "use server";
 
-import { AuthError, requireActivePhotographer } from "@/lib/auth-guards";
+import { AuthError, PHOTOGRAPHER_ROLES, requireActivePhotographer, requireSessionUserId } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 import { r2Client, R2_BUCKET_NAME } from "@/lib/r2";
 import { PutObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
@@ -8,7 +8,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { revalidatePath } from "next/cache";
 import { dispatchProcessingTick, processingLog } from "@/lib/processing-dispatch";
 import { retryExhaustedPhoto } from "@/lib/processing";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { PROCESSING_ID } from "@/lib/processing-policy";
 import { trackUploadAction } from "@/lib/upload-diagnostics";
@@ -40,6 +40,11 @@ type VerificationResult = UploadFailure | { success: true; code: "NEWLY_VERIFIED
 type RegistrationResult = UploadFailure
   | { success: true; code: "PUT_REQUIRED"; photoId: string; url: string; headers: UploadHeaders }
   | { success: true; code: "DUPLICATE" | "ALREADY_VERIFIED"; photoId: string };
+
+const verificationPhotoFields = {
+  eventId: true, status: true, originalKey: true, fileName: true, fileSize: true, mimeType: true, processingAttempts: true,
+} satisfies Prisma.PhotoSelect;
+type VerificationPhoto = Prisma.PhotoGetPayload<{ select: typeof verificationPhotoFields }>;
 
 function uploadFailure(code: UploadErrorCode): UploadFailure {
   return { success: false, code, message: uploadErrors[code] };
@@ -110,12 +115,15 @@ async function headOriginalWithDeadline(key: string) {
   }
 }
 
-async function lockUploadEvent(tx: Pick<Prisma.TransactionClient, "$queryRaw">, accountId: string, eventId: string) {
+async function lockUploadEvent(tx: Pick<Prisma.TransactionClient, "$queryRaw">, accountId: string, eventId: string,
+  enter: (stage: "lock_photographer" | "lock_event") => void) {
+  enter("lock_photographer");
   const [photographer] = await tx.$queryRaw<Array<{ status: string }>>`
     SELECT "status" FROM "Photographer" WHERE "id" = ${accountId} FOR UPDATE
   `;
   if (photographer?.status !== "ACTIVE") return false;
 
+  enter("lock_event");
   const [event] = await tx.$queryRaw<Array<{ photographerId: string; isBlocked: boolean }>>`
     SELECT "photographerId", "isBlocked" FROM "Event" WHERE "id" = ${eventId} FOR UPDATE
   `;
@@ -135,7 +143,7 @@ export async function generateUploadUrl(
   const diagnostic = trackUploadAction("upload-registration", context);
 
   try {
-    const account = await requireActivePhotographer();
+    const account = await requireActivePhotographer(diagnostic.enter);
     diagnostic.enter("validate");
     if (typeof eventId !== "string" || !PROCESSING_ID.test(eventId) ||
         (retryPhotoId !== undefined && (typeof retryPhotoId !== "string" || !PROCESSING_ID.test(retryPhotoId)))) {
@@ -145,9 +153,8 @@ export async function generateUploadUrl(
     if (!isValidUploadMetadata(fileMetadata)) return uploadFailure("INVALID_FILE_METADATA");
     const fileSize = BigInt(fileMetadata.size);
 
-    return await diagnostic.transaction(async (tx): Promise<RegistrationResult> => {
-      diagnostic.enter("lock_account_event");
-      if (!await lockUploadEvent(tx, account.id, eventId)) return uploadFailure("OPERATION_RESTRICTED");
+    const result = await diagnostic.transaction(async (tx): Promise<RegistrationResult> => {
+      if (!await lockUploadEvent(tx, account.id, eventId, diagnostic.enter)) return uploadFailure("OPERATION_RESTRICTED");
 
       let uploadPhoto: { id: string; originalKey: string | null };
       if (retryPhotoId !== undefined) {
@@ -159,9 +166,7 @@ export async function generateUploadUrl(
         if (existing.status !== "PENDING") return uploadFailure("INVALID_PHOTO_STATE");
         uploadPhoto = existing;
       } else {
-        const lockKey = `upload:${eventId}:${fileMetadata.name}:${fileMetadata.size}`;
-        diagnostic.enter("lock_upload_identity");
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+        // All registration writers hold this Event lock through deduplication and commit.
         const candidateId = randomUUID();
         const candidateKey = originalUploadKey(eventId, candidateId);
         diagnostic.enter("insert_pending");
@@ -226,6 +231,8 @@ export async function generateUploadUrl(
       }
       return { success: true, code: "PUT_REQUIRED", photoId, url, headers };
     });
+    if (result.success) diagnostic.success();
+    return result;
   } catch (error) {
     if (error instanceof AuthError) return uploadFailure("OPERATION_RESTRICTED");
     return uploadFailure(diagnostic.logException(error) ? "TEMPORARY_REGISTRATION_FAILURE" : "UNKNOWN_REGISTRATION_FAILURE");
@@ -239,19 +246,22 @@ export async function verifyUpload(photoId: string, options?: {
   const context: { photoId?: string; eventId?: string } = {};
   const diagnostic = trackUploadAction("upload-verification", context);
   try {
-    const account = await requireActivePhotographer();
+    const accountId = await requireSessionUserId(diagnostic.enter);
     diagnostic.enter("validate");
     if (typeof photoId !== "string" || !PROCESSING_ID.test(photoId)) return uploadFailure("OPERATION_RESTRICTED");
     context.photoId = photoId;
 
-    diagnostic.enter("read_photo");
-    const photo = await prisma.photo.findUnique({
-      where: { id: photoId },
-      include: { event: { select: { photographerId: true, isBlocked: true } } },
-    });
-    if (!photo || photo.event.photographerId !== account.id || photo.event.isBlocked) {
-      return uploadFailure("OPERATION_RESTRICTED");
-    }
+    diagnostic.enter("lookup_verification_target");
+    const [photo] = await prisma.$queryRaw<VerificationPhoto[]>`
+      SELECT p."eventId", p."status", p."originalKey", p."fileName", p."fileSize", p."mimeType", p."processingAttempts"
+      FROM "Photo" p
+      JOIN "Event" e ON e."id" = p."eventId"
+      JOIN "Photographer" ph ON ph."id" = e."photographerId"
+      WHERE p."id" = ${photoId} AND ph."id" = ${accountId}
+        AND ph."status" = 'ACTIVE' AND ph."role" IN (${Prisma.join(PHOTOGRAPHER_ROLES)})
+        AND NOT e."isBlocked"
+    `;
+    if (!photo) return uploadFailure("OPERATION_RESTRICTED");
     context.eventId = photo.eventId;
     const { fileMetadata } = options ?? {};
     if (fileMetadata !== undefined && !isValidUploadMetadata(fileMetadata)) return uploadFailure("INVALID_FILE_METADATA");
@@ -287,35 +297,42 @@ export async function verifyUpload(photoId: string, options?: {
     }
 
     const result = await diagnostic.transaction(async (tx): Promise<VerificationResult> => {
-      diagnostic.enter("lock_account_event");
-      if (!await lockUploadEvent(tx, account.id, photo.eventId)) return uploadFailure("OPERATION_RESTRICTED");
-      diagnostic.enter("read_photo");
-      const current = await tx.photo.findUnique({ where: { id: photoId } });
+      if (!await lockUploadEvent(tx, accountId, photo.eventId, diagnostic.enter)) return uploadFailure("OPERATION_RESTRICTED");
+      if (photo.status === "PENDING" && !headFailure) {
+        // Bind the transition to exactly the registration whose original passed HEAD.
+        diagnostic.enter("transition_uploaded");
+        const { count } = await tx.photo.updateMany({
+          where: {
+            id: photoId, eventId: photo.eventId, status: "PENDING", originalKey,
+            fileName: photo.fileName, fileSize: photo.fileSize, mimeType: photo.mimeType,
+          },
+          data: { status: "UPLOADED" },
+        });
+        if (count === 1) return { success: true, code: "NEWLY_VERIFIED" };
+      }
+
+      diagnostic.enter("read_verification_fallback");
+      const current = await tx.photo.findUnique({ where: { id: photoId }, select: verificationPhotoFields });
       if (!current || current.eventId !== photo.eventId) return uploadFailure("OPERATION_RESTRICTED");
       if (fileMetadata !== undefined && !matchesUploadMetadata(current, fileMetadata)) {
         return uploadFailure("RETRY_METADATA_MISMATCH");
       }
       const alreadyVerified = wasVerified(current);
       if (alreadyVerified && !checkStoredOriginal) return { success: true, code: "ALREADY_VERIFIED" };
-      if ((!alreadyVerified && (current.status !== "PENDING" || photo.status !== "PENDING")) ||
+      if ((!alreadyVerified && (current.status !== "PENDING" || photo.status !== "PENDING" ||
+          current.fileName !== photo.fileName)) ||
           current.originalKey !== photo.originalKey || current.fileSize !== photo.fileSize ||
           current.mimeType !== photo.mimeType) return uploadFailure("INVALID_PHOTO_STATE");
       if (headFailure) return headFailure;
       if (alreadyVerified) return { success: true, code: "ALREADY_VERIFIED" };
 
-      diagnostic.enter("transition_uploaded");
-      const transition = await tx.photo.updateMany({
-        where: { id: photoId, eventId: photo.eventId, status: "PENDING" },
-        data: { status: "UPLOADED" },
-      });
-      return transition.count === 1
-        ? { success: true, code: "NEWLY_VERIFIED" }
-        : uploadFailure("UNKNOWN_VERIFICATION_FAILURE");
+      return uploadFailure("UNKNOWN_VERIFICATION_FAILURE");
     });
     if (result.success && result.code === "NEWLY_VERIFIED") {
       diagnostic.enter("dispatch_processing");
       await dispatchProcessingTick(photo.eventId);
     }
+    if (result.success) diagnostic.success();
     return result;
   } catch (error) {
     if (error instanceof AuthError) return uploadFailure("OPERATION_RESTRICTED");

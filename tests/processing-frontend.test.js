@@ -138,6 +138,24 @@ test("restrictions stop polling; transient errors back off without exposing tran
   assert.equal(t.errors.length, 1); assert.equal([...t.timers.values()][0].at, 5000);
   await t.step(5000); assert.equal([...t.timers.values()][0].at, 15000); t.observer.stop();
 });
+test("a retryable 500 status response backs off, then polling resumes with the successful snapshot", async () => {
+  let requests = 0;
+  const ready = { ...fixturePhotos()[0], status: "READY" };
+  const t = observerTest([ready], () => ++requests === 1
+    ? Response.json({ error: "Unable to load processing status." }, { status: 500 })
+    : Response.json(snapshot([ready])));
+  t.observer.wake();
+  await t.step();
+  assert.equal(t.errors.length, 1);
+  assert.equal(t.restrictions.length, 0);
+  await t.step(4999);
+  assert.equal(requests, 1);
+  await t.step(1);
+  assert.equal(requests, 2);
+  assert.equal(t.states[0].photos[0].status, "READY");
+  assert.equal(t.timers.size, 0);
+  t.observer.stop();
+});
 
 function componentTest(photos, retry = async () => ({ success: true }), globals = {}, verifyUpload) {
   let cursor = 0, callbacks, mounted = true, writesAfterUnmount = 0;
@@ -329,13 +347,13 @@ test("dashboard client props omit raw errors and unneeded derivative keys from p
   const photo = { ...fixturePhotos()[6], updatedAt: new Date(), processingError: "Authorization Bearer secret-token-value",
     thumbKey: "private-thumb-key", webKey: "private-web-key", width: null, height: null };
   const pending = { ...photo, id: "pending-original", status: "PENDING", originalKey: "private-pending-original" };
-  const event = { id: EVENT, photographerId: owner, name: "Fixture", publicId: "fixture", isBlocked: false, status: "DRAFT", date: new Date(), photos: [photo, pending] };
+  const event = { id: EVENT, photographerId: owner, name: "Fixture", publicId: "fixture", isBlocked: false,
+    status: "DRAFT", date: new Date(), photos: [photo, pending], photoCount: 0, storageBytes: 0n };
   const jsx = (type, props) => ({ type, props });
   const h = harness({ "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" }, "lucide-react": {}, "next/link": "link",
     "next/navigation": { notFound: () => { throw new Error("Unexpected not found"); } },
     "src/lib/auth-guards.ts": { requireActivePhotographer: async () => ({ id: owner }) },
     "src/lib/db.ts": { prisma: { event: { findUnique: async () => event } } },
-    "src/lib/event-counters.ts": { reconcileEventCountersForRead: async () => ({ photoCount: 0, storageBytes: 0n }) },
     "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async () => ({ accepted: false }) },
     "./BulkUploader": "upload", "./ProcessingDriver": "processing", "./GalleryGrid": "grid", "./PublishToggle": "publish" });
   const tree = await h.load("src/app/dashboard/events/[id]/page.tsx").default({ params: Promise.resolve({ id: EVENT }) });
@@ -351,12 +369,13 @@ test("status responses and unexpected retry errors never forward legacy tokens o
   const owner = "33333333-3333-4333-8333-333333333333", photoId = "22222222-2222-4222-8222-222222222222";
   const secret = "Authorization: Bearer secret-token-value R2_ACCESS_KEY_ID=fake-key";
   const h = harness({ "src/lib/auth-guards.ts": { requireAuthenticatedUser: async () => ({ id: owner, status: "ACTIVE" }), requireActivePhotographer: async () => ({ id: owner }) },
-    "src/lib/db.ts": { prisma: { event: { findUnique: async () => ({ photographerId: owner, isBlocked: false }) }, $queryRaw: async () => [],
-      photo: { findMany: async () => [
-        { ...fixturePhotos()[6], id: photoId, updatedAt: new Date(), processingError: secret },
-        { ...fixturePhotos()[0], updatedAt: new Date(), originalKey: "private-pending-original" },
-      ] } } },
-    "src/lib/processing.ts": { sweepExpiredEventLeases: async () => 0, retryExhaustedPhoto: async () => { throw new Error(secret); } },
+    "src/lib/db.ts": { prisma: { $queryRaw: async (sql) => sql.join("").includes('FROM "Event" e')
+      ? [{ isBlocked: false, needsTerminalSweep: false }] : [
+        { ...fixturePhotos()[6], id: photoId, updatedAt: new Date(), processingError: secret, eligible: false, canCheckUpload: false },
+        { ...fixturePhotos()[0], updatedAt: new Date(), eligible: false, canCheckUpload: true },
+      ] } },
+    "src/lib/processing.ts": { sweepExpiredEventLeases: async () => assert.fail("Unexpected lease sweep"),
+      retryExhaustedPhoto: async () => { throw new Error(secret); } },
     "@aws-sdk/s3-request-presigner": {} });
   const response = await h.load("src/app/api/events/[id]/processing-status/route.ts").GET({}, { params: Promise.resolve({ id: EVENT }) });
   assert.equal(response.status, 200);

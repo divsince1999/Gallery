@@ -6,6 +6,16 @@ export function isExhausted(attempts: number) {
   return attempts >= 3 && attempts % 3 === 0;
 }
 
+/** The Photo row is aliased as p by callers. */
+export function terminalLeaseExpired() {
+  return Prisma.sql`(
+    p."status" = 'PROCESSING'
+    AND p."processingAttempts" >= 3 AND p."processingAttempts" % 3 = 0
+    AND p."processingLeaseExpiresAt" IS NOT NULL
+    AND p."processingLeaseExpiresAt" <= CURRENT_TIMESTAMP
+  )`;
+}
+
 /** Shared by candidate discovery, status work lists, and the locked claim. */
 export function processingEligibility() {
   return Prisma.sql`(
