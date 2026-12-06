@@ -20,7 +20,7 @@ function harness(overrides = {}, env = {}, globals = {}) {
   const cache = new Map();
   const mocks = { ...defaults, ...overrides };
   function load(file) {
-    if (Object.hasOwn(mocks, file)) return mocks[file];
+    if (Object.hasOwn(mocks, file) && mocks[file] !== undefined) return mocks[file];
     if (cache.has(file)) return cache.get(file).exports;
     assert.match(file, /^(src\/lib\/|src\/app\/)/);
     assert.match(file, /\.tsx?$/);
