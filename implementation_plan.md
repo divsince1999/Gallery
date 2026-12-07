@@ -2,6 +2,19 @@
 
 This document outlines the finalized, strict-scope technical implementation plan for Version 1 of the photo gallery platform.
 
+## Implemented follow-on milestone — Database and Dashboard Performance V1
+
+Performance V1 was implemented and cut over on 6 December 2026. It reduces database work for upload registration, verification, status requests, and dashboard views while preserving owner checks, event-locked counter reconciliation, and processing leases. The production schema and migrations are unchanged. The original V1 plan below remains the historical implementation baseline.
+
+| Role | Validated Vercel deployment | Published byte-exact Git commit |
+| --- | --- | --- |
+| Active optimized release | `dpl_Dk3dHpBCUJHaca8vafqBGVcKtVa7` | `ffd3b2f8836acfa31620e3a568a53b55cc2663c9` |
+| Ready recovery target | `dpl_3ZPBJk21Chw6d3bj1eicefc9FCpt` | `4b712fa008db6cb4278a3bd898bca96d6df74a81` |
+
+The app enforces strict production TLS and a pinned CA when creating the Prisma singleton, using an in-memory datasource override. The release remediated the recorded production dependency findings. Seven historical writers were retired and legacy upload transfers drained. Both native runtimes passed validation, and the diagnostic probe expired before promotion. Production functional smoke testing passed and the synthetic fixture was retained privately after unpublishing.
+
+Paired development benchmarks are available. The **21.6-second** production READY timing was one synthetic smoke-test result. The controlled production comparison is deferred. The optimized and recovery commits are published to GitHub `main` and `performance-v1/recovery`, respectively. Gallery's Vercel Git link remains disconnected, and publication preserved the active deployment, aliases, and cron without creating a deployment. See [Current State](current-state.md) for the closeout evidence and operating details.
+
 ## Proposed Changes / Scope
 
 ### 1. Foundation & ORM

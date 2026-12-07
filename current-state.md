@@ -1,216 +1,227 @@
 # Gallery — Current State
 
-_Last updated: 2026-11-25_
+_Last updated: 2026-12-07_
 
-## Product
-White-label, ad-free photo gallery platform for Indian photographers.
+## Product Overview
+White-label, ad-free photo gallery platform for Indian wedding, event, and portrait photographers.
+- **V1:** Photographers upload event photos, brand the gallery, and deliver a client gallery with single-photo original downloads, a shareable link, WhatsApp share, and a QR code.
+- **Admin V1:** Internal portal for photographer suspension, event blocking, and an immutable audit log.
 
 ## Current Version
-V1
+**V1 + Admin V1 + Processing Reliability V1 + Upload Reliability V1 + Database and Dashboard Performance V1, deployed**
 
-## Development Status
-- Phase 1 — VERIFIED
-- Phase 2 (Event Management + R2 + upload + processing) — STABILIZED & VERIFIED
-- Photographer Gallery (read-only) — STABILIZED & VERIFIED
-- Public Client Gallery (unauthenticated viewer + publish toggle + branding + expiry enforcement) — IMPLEMENTED & VERIFIED
-- Optional Gallery Expiry (creation form input + server validation + database persistence) — IMPLEMENTED & VERIFIED
-- Individual Original Downloads (short-lived presigned GET URLs from private bucket + access control + download UI) — IMPLEMENTED & VERIFIED
-- Gallery Sharing and QR Codes (copy link + WhatsApp share + dynamic QR code generator + download PNG + draft/expiry protection + client share modal) — IMPLEMENTED & VERIFIED
-- Production Deployment & R2 Upload Stabilization (Vercel Production + Cloudflare R2 `gallery-originals-prod` + SigV4 presigned upload fix + Prisma connection pool reuse) — VERIFIED & LIVE
-- Overall V1 Status: PRODUCTION READY & VERIFIED LIVE (Core V1 deployed, stabilized, and verified on Vercel at `https://gallery-peach-gamma-87.vercel.app`)
+Production application: `https://gallery-peach-gamma-87.vercel.app`
 
-### Local Processing Reliability V1 milestone — 25 November 2026
+Active production deployment: `dpl_Dk3dHpBCUJHaca8vafqBGVcKtVa7`. GitHub `main` contains the byte-exact optimized application commit `ffd3b2f8836acfa31620e3a568a53b55cc2663c9`. The documentation follow-up preserves that application source. [Vercel production deployment](https://vercel.com/divyang-pipaliyas-projects/gallery/Dk3dHpBCUJHaca8vafqBGVcKtVa7)
 
-The uncommitted local backend and photographer processing UI are implemented on `main`: server-side tick handoff/continuation, two-live-lease event cap, monotonic retry cycles, READY counter reconciliation, state-aware processing progress, individual exhausted-cycle retry, and supplementary browser recovery. The isolated Preview benchmark remains shelved; deployment preparation targets the normal `main` workflow.
+### Database and Dashboard Performance V1 milestone closed on 6 December 2026
 
-Fresh local validation: 74 offline processing tests, 69 Gate 2 checks, and 80 development-database integration tests passed, including all worker scenarios 1–22. TypeScript, scoped linting and the normal Turbopack build passed. Database targets were verified as Seoul before access; fixtures were scoped and cleaned. No production resources or real R2 objects were changed. CRON_SECRET is not configured locally. Vercel background handoff, live storage performance, memory and browser-closed end-to-end processing still require operator verification. No commit, push, deployment or environment modification was performed.
+- Optimized database access for upload actions, processing-status polling, and the owner event dashboard. Counter reconciliation continues to use the event lock and the worker retains lease fencing. Production schema and migrations were unchanged.
+- The validated recovery deployment is `dpl_3ZPBJk21Chw6d3bj1eicefc9FCpt`. Its byte-exact commit `4b712fa008db6cb4278a3bd898bca96d6df74a81` is published on GitHub `performance-v1/recovery`. Both candidates passed strict TLS, pinned CA, read-only Prisma `READ COMMITTED`, and native Sharp JPEG-to-WebP verification. The temporary probe expired at 21:20:03 IST and returned HTTP 404 after promotion.
+- The release updated Next.js to 16.4.6, Sharp to 0.35.6, and `source-map-js` to 1.3.0. The recorded production-only dependency audit cleared the one critical and two high findings in the baseline. The full audit still recorded one high and seven moderate findings in tooling dependencies.
+- Seven obsolete writer deployments were removed and verified unreachable. The time-based drain elapsed and the operator confirmed direct legacy R2 transfers had settled. All three production aliases and the active processing cron point to the optimized deployment.
+- Production smoke testing verified login, the dashboard, event creation, registration, direct upload, verification, one READY photo, the displayed storage counter, both WebP derivatives, public gallery publication, and an original download with matching SHA-256. The photo reached READY in **21.6 seconds from file selection** in this single functional smoke. The synthetic event `fbfff8be-7f3a-4387-b578-8844f3c9d7db` and photo `542ab537-1bb6-47ef-8997-0a925fcf3cf3` remain private in `DRAFT`, with public access denial verified after unpublishing.
+- In the two paired seven-image development runs, median workload status requests went from 11.94 s to 7.97 s, and median event refreshes from 5.12 s to 3.66 s. The controlled production comparison was deferred, so quantified production improvement remains unverified.
 
-See [implementation/runbook](docs/processing-reliability-v1-implementation.md) and [frontend verification/deployment checklist](docs/processing-reliability-v1-frontend-verification.md).
+### Upload Reliability V1 milestone closed on 28 November 2026
 
-## Phase 1 Completed
-- Next.js + TypeScript + Tailwind
-- PostgreSQL + Prisma
-- Prisma Client global singleton reuse across serverless executions (`src/lib/db.ts`)
-- Auth.js credentials authentication
-- bcryptjs password hashing
-- Photographer signup/login/logout
-- Protected dashboard
-- Photographer profile
-- Brand Kit
-- Production build
-- Lint/type checks
-- Security audit
-- Database persistence verification
+Uploads verify storage before retransmitting after an ambiguous failure. Originals use create-only conditional PUT. Each cycle allows three attempts with default backoffs of 2 and 5 seconds, and manual Retry starts a new cycle after exhaustion. A 60-second inactivity watchdog resets when uploaded bytes increase, and verification HEAD has a 15-second deadline. The uploader displays structured errors with recovery instructions. **Check upload** can recover an interrupted `PENDING` photo from an existing original or offer **Select original** when storage confirms absence. Reselection preserves the photo ID and original key and replaces a stale failed queue item for the same upload. Recognized transient Prisma errors can retry registration or verification. Upload transactions use a 5-second acquisition wait and a 15-second execution timeout.
 
-## Phase 2 Completed
+Validation passed 76 upload reliability tests, 78 processing regression tests, 18 admin and diagnostic tests, and 69 Gate 2 regression checks. TypeScript, scoped ESLint, and the isolated offline production build passed. All planned local manual recovery scenarios passed. Development Chromium and R2 checks confirmed conditional PUT enforcement and unchanged SHA-256 and metadata after a rejected overwrite. Development recovery fixture cleanup was verified.
 
-### Event Management
-- `createEvent` server action: auth, validation, random 32-hex `publicId`, retry on collision, optional `expiryDate` parsing and validation.
-- Event details page is ownership-gated (404 for other users' events or non-existent events) and displays Event Details including Client Name, Event Date, Gallery Expiry status, and IDs.
-- Event publishing and expiry: photographers can toggle between DRAFT and PUBLISHED; optional gallery expiry date can be set during creation or left blank for no expiration; expired galleries return 404.
+In production, the seven-photo bulk upload passed. The operator verified automatic network recovery with the same original object ID and eight READY photos. The production URL signed `content-type;host;if-none-match`, a browser PUT with different image bytes against a disposable original returned HTTP 412, and the CORS preflight returned HTTP 204. An independent production SHA-256 and metadata comparison was outside the test, and the production disposable test data remains in place. See the [Upload Reliability V1 verification and rollout record](docs/upload-reliability-v1-original-overwrite-protection.md).
 
-### Cloudflare R2
-- Storage Environments:
-  - Development Private Bucket: `gallery-storage-dev` — originals under `events/{eventId}/originals/{photoId}`
-  - Production Private Bucket: `gallery-originals-prod` (Asia-Pacific / APAC location hint) — originals under `events/{eventId}/originals/{photoId}`
-  - Public Bucket: `gallery-public` — `events/{eventId}/web/{photoId}.webp` and `events/{eventId}/thumbs/{photoId}.webp`
-- Env: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_PUBLIC_BUCKET_NAME`, `NEXT_PUBLIC_R2_PUBLIC_URL`.
-- S3 Client Configuration (`src/lib/r2.ts`):
-  - `region: "auto"`
-  - `endpoint: https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`
-  - `requestChecksumCalculation: "WHEN_REQUIRED"`
-  - `responseChecksumValidation: "WHEN_REQUIRED"`
-- Verified: public web/thumb URLs return 200 `image/webp`; original URL returns 404 from public CDN.
+### Processing Reliability V1 milestone closed on 27 November 2026
 
-### Photo records
-- `Photo` has status (`PENDING`, `UPLOADED`, `PROCESSING`, `READY`, `FAILED`), `originalKey/webKey/thumbKey`, `width/height`, `originalSizeBytes/webSizeBytes/thumbSizeBytes`, `processingAttempts`, `processingError`.
-- Migration `20261004065359_add_processing_attempts` applied.
+Server-side tick handoff and continuation, a cap of two live leases per event, monotonic retry cycles, READY counter reconciliation, and the photographer retry UI are deployed. Automated validation passed 74 offline tests, 69 Gate 2 regression checks, and 80 development database tests (including all 22 worker scenarios). TypeScript, scoped linting, and the Turbopack build also passed.
 
-### Presigned uploads
-- `generateUploadUrl`: auth + ownership, JPEG/PNG/WebP only (HEIC rejected), 50 MB max, race-safe Photo creation (advisory lock, array-based transaction), duplicate detection across all five statuses, 15-minute presigned PUT.
-- SigV4 Header Cleanliness: `PutObjectCommand` omits `ContentLength` and sets `requestChecksumCalculation: "WHEN_REQUIRED"` in `S3Client`, ensuring generated presigned PUT URLs produce clean `X-Amz-SignedHeaders=host`. This eliminates AWS SDK v3 checksum mismatches and browser `HTTP 403 Forbidden` signature errors on direct uploads.
-- `verifyUpload`: `HeadObject` existence check, strict `PENDING → UPLOADED`.
+The operator observed production processing of photos up to 40 MB and confirmed processing continued with the browser closed, supported by Vercel READY outcome logs. The exact invocation start time relative to tab closure was not captured. Two tick durations, 13.26 s and 15.94 s, likely represent processing invocations, with no exact photo correlation. Maximum observed function-instance memory was 609 MB of 2,048 MB. Manual original upload retry recovered an `ERR_CONNECTION_RESET` failure.
 
-### Bulk uploader
-- `BulkUploader.tsx`: dropzone, 4 concurrent uploads, XHR progress, retry of failed uploads, `beforeunload` guard, duplicate skipping.
-- `SingleUploader.tsx` is no longer rendered (unused foundation component).
+The local manual processing retry moved from attempt 3 to 4 and reached READY. The original stayed unchanged, the derivative keys matched attempt 4, the lease cleared, and both counters matched READY data. The disposable fixture was cleaned up. The daily recovery cron is registered and Active. Actual scheduled execution remains unverified.
 
-### Image processing
-- `src/lib/processing.ts` (sharp): EXIF rotate, web 2048px q82 WebP, thumb 480px q75 WebP.
-- Optimistic-lock claim, max 3 attempts, then stays `FAILED`.
-- On READY: sets sizes/dimensions, clears `processingError`, increments `Event.photoCount` and `Event.storageBytes` (original + web + thumb).
-- Page-driven for V1: `ProcessingDriver.tsx` coordinates processing (`/api/photos/[id]/process`, max 2 concurrent), halts polling when idle, and wakes up via `photo-uploaded` events from `BulkUploader` or tab visibility changes. Single polling chain and unmount cancellation enforced. No cron/worker.
+See the [Processing Reliability V1 deployment at `2d12d07`](https://vercel.com/divyang-pipaliyas-projects/gallery/F2Pyu4aLxQo96kDenGMvbNvP9MjQ), the [implementation handoff](docs/processing-reliability-v1-implementation.md), and the [verification record](docs/processing-reliability-v1-frontend-verification.md) for evidence and remaining checks. The isolated Preview benchmark remains shelved.
 
-### Gallery rendering (photographer, read-only)
-- `GalleryGrid.tsx`: READY photos only; `thumbKey` for tiles, `webKey` in the viewer; never `originalKey`; responsive grid (2 cols on mobile, up to 6 on desktop); empty state ("No ready photos"); queue status counts for pending/uploaded/processing/failed.
-- Full screen Lightbox viewer includes:
-  - Previous and Next navigation buttons
-  - Keyboard arrow navigation (ArrowLeft / ArrowRight)
-  - Close button and Escape key support
-  - Image counter indicator (`X / Y`)
-  - Pointer-events-none overlay to avoid obscuring tiles
+---
 
-### Public Client Gallery (unauthenticated client viewer)
-- Public route: `src/app/gallery/[publicId]/page.tsx`
-  - Validates `publicId` format via `/^[a-zA-Z0-9_-]{8,64}$/` (accommodating 16-character, 32-character, and alphanumeric public identifiers while rejecting arbitrary/malformed inputs); invalid formats return 404 immediately.
-  - Enforces `Event.status === "PUBLISHED"`; draft events return 404 (preventing discovery/enumeration).
-  - Enforces `Event.expiryDate`; expired events return 404.
-  - Photo query filters strictly for `READY` status (`where: { status: "READY" }`).
-  - Private original isolation: `originalKey` is never queried or transmitted; tiles use `thumbKey` (480px WebP) and lightbox viewer uses `webKey` (2048px WebP) from the public CDN.
-- Photographer publish workflow:
-  - `togglePublishEvent` server action in `src/app/dashboard/events/[id]/actions.ts`: enforces active NextAuth session and event ownership verification before updating `Event.status` to `PUBLISHED` or `DRAFT`.
-  - `PublishToggle.tsx` component in `src/app/dashboard/events/[id]/page.tsx`: provides one-click publishing/unpublishing, live shareable client URL display, and instant link copying.
-- Client gallery component: `src/app/gallery/[publicId]/ClientGallery.tsx`
-  - Studio branding: studio name, logo, and brand primary color accent.
-  - Responsive thumbnail grid with lazy loading and hover download actions.
-  - Fullscreen lightbox viewer with Next/Previous navigation, keyboard controls (`ArrowLeft`, `ArrowRight`, `Escape`), image counter indicator, and "Download Original" action.
-  - Empty state when no ready photos exist.
-  - Completely excludes all photographer admin controls, uploaders, and queue statuses.
+## Status by category
 
-### Individual Original-Photo Downloads
-- Route Handler: `src/app/api/gallery/[publicId]/photos/[photoId]/download/route.ts`
-- Core security logic: `src/lib/downloads.ts` (`generatePhotoDownloadUrl`)
-- Strict server-side checks:
-  1. Validates `publicId` format via `/^[a-zA-Z0-9_-]{8,64}$/`.
-  2. Confirms event exists and is `PUBLISHED` (draft events return 404).
-  3. Confirms event is not expired (expired events return 404).
-  4. Confirms photo exists and strictly belongs to that event (cross-event tampering returns 404).
-  5. Confirms photo status is `READY` (non-ready, pending, or failed photos return 404).
-  6. Confirms `originalKey` presence in private originals bucket (`R2_BUCKET_NAME`).
-- Signs a 5-minute (`expiresIn: 300`) presigned GET URL with `ResponseContentDisposition: attachment; filename="${encodeURIComponent(photo.fileName)}"`.
-- Returns a `302 Found` redirect with `Cache-Control: no-store, max-age=0`.
-- Client Gallery UI: Download button integrated into both grid tiles (hover) and fullscreen lightbox viewer controls (`#client-lightbox-download`).
+### Completed and production-verified
+- Core photographer signup, login, brand kit, event create, direct-to-R2 upload, branded public gallery, single-photo original download, link / WhatsApp / QR share.
+- Production database migration `20261030000000_admin_v1_foundation` applied on Tokyo Supabase (`hzwyxlkkjnchptsmuzmw`) and confirmed by the operator.
+- Admin V1 routes deployed. Production `/admin` is served by this commit. The earlier 404 was the previous `origin/main` commit `e6b270b`, which had no `src/app/admin`.
+- The authorized production administrator was promoted. The promotion transaction committed an `ADMIN_PROVISIONED` audit row. Local dashboard checks of the admin UI succeeded after deployment.
 
-### Gallery Sharing and QR Codes
-- Photographer Event Dashboard: `src/app/dashboard/events/[id]/PublishToggle.tsx`
-  - Copy Link: Prominent action with instant visual confirmation (`Copied!`) and read-only text input (`#public-gallery-url-input`) for desktop and mobile ergonomics.
-  - WhatsApp Share: Prefills personalized client greeting (`https://wa.me/?text=...`) including client name, event name, and the working public gallery link.
-  - Dynamic QR Code: Real-time QR generation (`qrcode` library, high-resolution PNG) encoding the exact public gallery URL.
-  - Download QR Code: Direct PNG download button (`#download-qr-btn`) allowing photographers to save the QR code for print marketing, welcome signage, or reception table cards.
-  - Draft & Expiry Protection: Clear warning banners `#unpublished-warning-banner` and `#expired-warning-banner`. Sharing controls are gated during DRAFT mode to prevent accidental client exposure to 404 links.
-- Client Public Gallery Share Modal: `src/app/gallery/[publicId]/ClientGallery.tsx`
-  - Header Share Button (`#client-share-button`): Opens an elegant sharing dialog.
-  - Allows clients and guests to copy link, share via WhatsApp, or display the QR code for on-screen mobile scanning.
+### Implemented, with automated tests, not separately re-certified in this production pass
+- Private derivative signing for public gallery, photographer dashboard, and admin inspection. The code is in the deployed commit and has a local test suite. This baseline does not record a fresh production browser pass of blocked-event and suspended-account image denial.
+- Worker lease fencing, retry-cycle boundaries, and storage-counter reconciliation are covered by offline and development database tests. The exhausted-cycle retry has a local manual pass. Its production UI path has yet to be exercised.
 
-## Verification Results (2026-10-27 — Production Release & R2 Upload Stabilization)
-- Commits:
-  - `d874a6b`: `fix: reuse Prisma client in production`
-  - `3af3608`: `fix: resolve R2 presigned upload signature mismatch`
-  - `81171e2` & `172e42a`: `test: add temporary authenticated R2 storage diagnostic` & `test: verify production R2 account configuration`
-  - `e6b270b`: `chore: remove temporary R2 diagnostic`
-- Live Production Environment:
-  - Vercel Host: `https://gallery-peach-gamma-87.vercel.app` (Ready / `main`)
-  - Cloudflare R2: `gallery-originals-prod` (Asia-Pacific / APAC location hint)
-- Verification Milestones:
-  - SigV4 Signature Cleanliness: Confirmed `X-Amz-SignedHeaders=host` in production presigned URLs, eliminating browser upload 403 Forbidden errors.
-  - Serverless Database Connection Pooling: Verified global Prisma client reuse on Vercel without connection exhaustion.
-  - Live Diagnostic & Cleanup: Temporary server-side diagnostic validated write/delete permissions and account/bucket configuration, followed by 100% clean diagnostic code removal without residual test artifacts or regressions.
-  - Real Production Photo Upload: Tested and confirmed live end-to-end photo upload, processing, and display in Photographer Gallery.
+### Known limitations
+- Intermittent network failures can still exhaust an upload cycle. Interrupted `PENDING` records can be recovered manually. Automatic stale `PENDING` cleanup and resumable multipart uploads remain deferred.
+- Large-scale production upload performance remains untested. Database-dependent response latency remains a concern for registration, verification, and dashboard status requests. If a verification commit succeeds but its acknowledgement is lost, existing recovery may pick up an `UPLOADED` photo later.
+- The seven identified historical writers were retired during the Performance V1 cutover. Their legacy upload URL and transfer drainage was verified before promotion.
+- The npm `cache-dir` and `allowScripts` warnings remain maintenance items.
+- Production processing reliability at scale and the production manual processing retry remain untested. Both processing routes retain the 60-second execution limit. Retry scheduling is best effort and actual execution of the daily recovery cron remains unverified.
+- [Vercel classifies Cron Jobs as legacy](https://vercel.com/docs/schedules/cron-jobs) and confirms that [existing jobs continue to work](https://vercel.com/changelog/vercel-schedules-is-now-in-public-beta). Evaluate a future migration to Vercel Schedules using the [migration guide](https://vercel.com/docs/schedules/migrate-from-cron-jobs).
+- Duplicate detection uses `fileName` and `fileSize` within one event. Matching filename, size and MIME type establish metadata compatibility. Content equality requires a byte comparison or a content hash.
+- The public gallery and the photographer event page load the whole photo list in one query. Admin lists use offset pages. A large gallery pays that cost on every view.
 
-## Verification Results (2026-10-17 — Gallery Sharing and QR Codes)
-- TypeScript: `npx tsc --noEmit` passed with 0 errors.
-- ESLint: `npm run lint` passed with 0 errors / 0 warnings.
-- Production Build: `npm run build` compiled cleanly in 1.8s (Next.js 16.3.5 Turbopack).
-- Automated Sharing & QR Suite (`scratch/verify_sharing_qr.ts`):
-  - Copy Link produces exact working public gallery URL (`http://localhost:3000/gallery/...`).
-  - WhatsApp Share URL contains pre-filled message with exact public gallery URL.
-  - QR Code PNG generated via `qrcode` and decoded via `jsQR` matches public gallery URL with 100% fidelity.
-  - Unauthenticated/incognito request to published gallery returns `200 OK`.
-  - Draft gallery returns `404 Not Found`.
-  - Expired gallery returns `404 Not Found`.
-- Browser E2E Test: Full verification recorded (`verify_sharing_qr_1792230777811.webp`). Verified photographer dashboard sharing controls, copy link feedback, WhatsApp link, QR code render and download, and client gallery share modal.
+### Deferred V2
+From `Photography Platform — V1 & V2 Product Scope.md`: client favorites and selection, comments, approval, a separate client portal, gallery passwords, AI face search, video, CRM, invoices, subscriptions, affiliates, team accounts, archive/restore, and a profitability dashboard. The original V1 plan also excluded ZIP / download-all. Those are not in the codebase.
 
-## Verification Results (2026-10-17 — Individual Downloads)
-- TypeScript: `npx tsc --noEmit` passed with 0 errors.
-- ESLint: `npm run lint` passed with 0 errors / 0 warnings.
-- Production Build: `npm run build` compiled cleanly in 2.3s (Next.js 16.3.5 Turbopack); compiled dynamic route `ƒ /api/gallery/[publicId]/photos/[photoId]/download`.
-- Automated Individual Download Suite:
-  - Valid photo download: `302 Found` redirect to presigned GET URL -> fetched binary stream from R2 (HTTP `200 OK`, verified complete original byte payload and `attachment; filename` header).
-  - Cross-event photo access tampering: `404 Not Found`.
-  - Draft event photo download: `404 Not Found`.
-  - Expired event photo download: `404 Not Found`.
-  - Non-READY photo download: `404 Not Found`.
-  - Invalid public ID / photo ID: `404 Not Found`.
-  - Direct public CDN access to originalKey: `404 Not Found` (storage isolation maintained).
-- Automated Expiry Tests:
-  - Event creation with blank expiry -> stored as `null`, published gallery returns `200 OK`.
-  - Event creation with future expiry -> stored as future timestamp (`2026-12-31T00:00:00.000Z`), published gallery returns `200 OK`.
-  - Event creation with past expiry -> stored as past timestamp (`2026-10-10T00:00:00.000Z`), published gallery returns `404 Not Found`.
-  - Server validation: blank/whitespace/null parses to `null`, valid date strings parse to Date, invalid date strings correctly throw `Invalid expiry date`.
-- Browser E2E Test: Full verification recorded (`verify_client_download`). Verified lightbox download button rendering with valid download URL pointing to `/api/gallery/.../download`.
+### Repository publication
 
-## Verification Results (2026-10-15)
-- TypeScript: `npx tsc --noEmit` passed with 0 errors.
-- ESLint: `npm run lint` passed with 0 errors / 0 warnings.
-- Production Build: `npm run build` compiled cleanly in 14.3s with dynamic server route `/gallery/[publicId]`.
-- Automated Security & Functional Suite:
-  - Invalid publicId format (e.g. punctuation, short length) -> 404.
-  - Non-existent publicId -> 404.
-  - Unpublished (DRAFT) event -> 404.
-  - Published 16-character publicId (`d1b5374d9beea244`) -> 200 OK.
-  - Published 32-character publicId (`f02a9276c92c5e472e5ef498f693c342`) -> 200 OK.
-  - Original key leakage check -> Passed (0 occurrences of `gallery-storage-dev` or `/originals/` in HTML).
-  - Expired event access -> 404.
-  - Immediate unpublishing revocation -> 404.
-- Browser E2E Test: Full verification recorded (`verify_reported_url` and `public_gallery_test`). Verified studio brand header, event metadata, photo grid, lightbox opening with web-size image, navigation, and modal dismissal.
+Both byte-exact commits were published atomically on 6 December 2026 after Gallery's Vercel Git link was disconnected. The link remains disconnected. Remote refs, deployment inventory, all three aliases, the processing cron, and the checked production settings were verified after the push. The milestone documentation is recorded separately from the validated application commits.
 
-## Known Limitations
-- Manually resetting READY → UPLOADED via external script and reprocessing double-counts `photoCount`/`storageBytes`. (Normal application code never does this).
-- Counters only increase; no photo delete/decrement path in V1.
-- Processing runs only while the event page is open in the photographer's browser.
-- `FAILED` after 3 attempts has no UI retry; failed photos show only as a count, `processingError` is not surfaced.
-- Duplicates are detected by file name + size.
-- No pagination/virtualization; plain `<img>` tiles.
-- `NEXT_PUBLIC_R2_PUBLIC_URL` is a `pub-*.r2.dev` dev domain rather than a custom domain.
-- No client selections, favorites, comments, or bulk downloads (strictly excluded from V1).
+---
 
-## Architectural Rules
-- `Event.id` = internal UUID
-- `Event.publicId` = public gallery identifier
-- R2 keys use internal UUIDs
-- Originals remain private in `R2_BUCKET_NAME` (`gallery-storage-dev` in development, `gallery-originals-prod` in production)
-- Web/thumb assets are public CDN assets in `gallery-public`
-- Every server operation validates authentication + resource ownership
-- V1 retry means restart failed uploads, not byte-level resumable uploads
-- Processing failures are separate from client upload failures; `Photo.status = FAILED` means processing failed and is retried via the processing driver, not re-uploaded
-- Photo records are the source of truth for individual upload state
+## Architecture
+
+- Next.js 16.4.6 App Router in production, React 19.2.8, TypeScript strict, Tailwind CSS v4
+- NextAuth.js v4.24.15 credentials and bcryptjs
+- Prisma 5.22.0 through `src/lib/db.ts`
+- PostgreSQL on Supabase
+- Cloudflare R2 through the AWS SDK
+- Sharp 0.35.6 on the production server: 2048px WebP preview, 480px thumbnail
+- `qrcode` for share images
+
+The early implementation plan described client-side processing and public CDN delivery of web and thumb objects. The code no longer does either. Processing is server-side Sharp. Derivatives are private objects returned through short-lived signed URLs.
+
+### Databases
+| Environment | Region | Project | Host | Use |
+| :--- | :--- | :--- | :--- | :--- |
+| Development | Seoul | `ctakeggqzevyvnijwayy` | `aws-0-ap-northeast-2.pooler.supabase.com` | Local `.env` |
+| Production | Tokyo | `hzwyxlkkjnchptsmuzmw` | `aws-0-ap-northeast-1.pooler.supabase.com` | Live app and the applied migration |
+
+The production app uses the Tokyo transaction pooler on port `6543`. In Vercel Production, `src/lib/production-database.ts` validates the existing database binding, enforces `sslmode=require&sslcert=prod-ca-2021.crt&sslaccept=strict` in memory, and checks the CA digest before `src/lib/db.ts` passes the resulting URL to Prisma via `datasourceUrl`. This leaves the protected binding intact and rejects invalid production configuration. The certificate is `prisma/prod-ca-2021.crt` (SHA-256 `700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7`). Prisma resolves the relative certificate name from the `prisma/` directory. Operator-controlled migrations use the separate strict-TLS `DIRECT_URL` on session-pooler port `5432`.
+
+### Object storage
+Originals and derivatives live in R2. The operator confirmed these bucket names. Both environments use the same Cloudflare account, with separate buckets.
+
+| Environment | Private originals | Derivatives |
+| :--- | :--- | :--- |
+| Development | `gallery-storage-dev` | `gallery-public` |
+| Production | `gallery-originals-prod` | `gallery-derivatives-prod` |
+
+Object keys in the current code:
+
+- Originals, written at upload: `events/{eventId}/originals/{photoId}` (`src/app/dashboard/events/[id]/actions.ts`).
+- Web preview, written by `processPhotoCore()`: `events/{eventId}/web/{photoId}_a{attempt}.webp`.
+- Thumbnail, written by `processPhotoCore()`: `events/{eventId}/thumbs/{photoId}_a{attempt}.webp`.
+
+`attempt` is the fencing value of `processingAttempts` after the claim increments it. Older notes that omit `_a{attempt}` do not match `src/lib/processing.ts`.
+
+The SDK still reads the derivative bucket from `R2_PUBLIC_BUCKET_NAME`. That name is historical. `signDerivativeKey()` in `src/lib/derivatives.ts` issues a 60-second presigned GET with `Cache-Control: private, no-store`. It does not publish a stable CDN URL.
+
+Authorization happens before signing:
+
+- Public: `GET /api/gallery/[publicId]/photos/[photoId]/view`. The event must be published, unblocked, unexpired, and owned by an `ACTIVE` photographer. The photo must be `READY`.
+- Dashboard: `GET /api/events/[id]/photos/[photoId]/view`, owner and active photographer.
+- Admin: `GET /api/admin/events/[id]/photos/[photoId]/view`, so an administrator can inspect a blocked event without a public link.
+
+Original downloads stay on `GET /api/gallery/[publicId]/photos/[photoId]/download`: a short-lived presigned GET with `Content-Disposition: attachment`.
+
+Public gallery pages still return 404 for missing, draft, blocked, expired, or suspended-owner events.
+
+---
+
+## Admin V1
+
+Routes under `src/app/admin`:
+
+- `/admin`
+- `/admin/photographers` and `/admin/photographers/[id]`
+- `/admin/events` and `/admin/events/[id]`
+- `/admin/audit-logs`
+
+`src/app/admin/layout.tsx` is the admin sidebar. It is in commit `90af926`. `requireAdmin()` in `src/lib/auth-guards.ts` re-reads `role` and `status` from PostgreSQL. Unauthenticated visitors go to `/login`. A non-admin goes to `/dashboard`. A suspended account goes to `/suspended`. There is no `getAdminSession()` function; older notes that named one were wrong.
+
+Mutations go through `src/lib/admin-service.ts`: `blockEvent`, `unblockEvent`, `suspendPhotographer`, `reactivatePhotographer`. Each update and its `AuditLog` insert share one transaction. The Prisma client in `src/lib/db.ts` rejects `AuditLog` update and delete. The provisioning CLI uses its own `PrismaClient`, not that extended client. Its insert is create-only.
+
+Production provisioning used `scripts/provision-admin.js` against the Tokyo session pooler. It promoted the authorized administrator and committed the audit row. Development-only helpers `scripts/dev-promote-secondary-admin.js` and `scripts/dev-restore-secondary-account.js` are not the production path.
+
+Migration `prisma/migrations/20261030000000_admin_v1_foundation/migration.sql` remains pinned at SHA-256 `cf1d4ccb27393eab253c9d071e09b20c841938a3cdb8621715833ef5b193a56a`. It added photographer `role` / `status`, event block columns, photo processing leases, and `AuditLog`. It is applied in production. `run-gallery-prod-migration.ps1` is the operator script that applied it. Do not edit the migration file.
+
+---
+
+## Processing, uploads, and galleries
+
+Upload verification makes the photo `UPLOADED` and requests an authenticated server tick. Each tick accepts the request and processes at most one photo through `after()`, then can hand off to another tick. The browser observes progress and provides supplementary recovery. The two-live-lease cap applies per event. Both processing routes have a 60-second execution limit.
+
+The bulk uploader can retry original transfers using verification-first recovery. The separate **Retry processing** control requeues an exhausted `FAILED` photo without uploading the original again. Upload and processing cycles each allow three attempts. The processing lease and the monotonic attempt token fence finalization.
+
+`photoCount` and `storageBytes` are reconciled from READY rows in the same transaction that marks a photo `READY` (`src/lib/processing.ts`). Authorized dashboard and admin detail reads also reconcile stored counters. Failed and abandoned photos contribute neither a READY count nor READY storage.
+
+Duplicate registration locks on `fileName` and `fileSize` for that event. It can reuse a matching `PENDING` row or acknowledge an already verified row. Two different files can share a name and size. The same bytes under another name are stored again.
+
+`/gallery/[publicId]` loads every `READY` photo, ordered by `createdAt`, with no page size. The dashboard event page loads every photo for that event the same way. Admin photographer, event, and audit pages use offset pagination from `src/lib/pagination.ts`. A large public gallery therefore sends the full photo list and then signs derivative URLs as the client displays them.
+
+---
+
+## Processing reliability investigation (historical planning baseline)
+
+The deployed implementation and verification results are recorded above. This section retains the earlier design and development measurements.
+
+`docs/gallery_processing_reliability_v1_plan.md` and `docs/gallery_processing_reliability_v1_pre_implementation_check.md` are the historical design and pre-implementation records. The feature shipped with no database migration.
+
+The plan keeps PostgreSQL as the queue. A tick route returns 202 and registers `after()` on that same invocation. Nested `after()` does not start a new invocation or reset `maxDuration`. Continuation is a new tick request only after a claimed photo or a terminal lease sweep that still has another eligible photo. Cron is best-effort recovery, not a guarantee. Attempt numbers stay monotonic. At most two live leases per event are counted inside the existing event row lock. There is no global cap. Backoff of 15 seconds and 60 seconds only decides whether a `FAILED` row is eligible. It does not schedule a later run. A durable `FAILED` row is not a promised future invocation.
+
+The process route still exports `maxDuration` of 60 seconds. One photo's download, Sharp, and two uploads share that budget. The local timings below are from the development machine. They are not a Vercel measurement. A large original already used about 43 seconds locally, so a slower function-to-R2 path can cross 60 seconds.
+
+### Development benchmark, 2026-11-21
+
+`scripts/dev-processing-benchmark.js` ran against Seoul development and the development buckets. It created temporary `benchmark_` records, processed four photos through `processPhotoCore()`, and cleaned those records and objects up. All four reached `READY`. Cleanup completed. The script was not left running.
+
+Fixtures in `benchmark-fixtures/`:
+
+| Fixture | Bytes | Dimensions |
+| :--- | ---: | :--- |
+| `small.jpg` | 2,959,854 (2.82 MiB) | 3280 × 2460 |
+| `large.jpg` | 47,362,500 (45.17 MiB) | 1000 × 1000 |
+
+The large file is about 47 bytes per pixel. Its download cost follows the byte size. Its Sharp cost follows the pixel count, which is why Sharp was faster on the large file than on the small one.
+
+Individual runs:
+
+| Operation | Small | Large |
+| :--- | ---: | ---: |
+| Download | 2405.7 ms | 27939.9 ms |
+| Sharp | 474.6 ms | 236.2 ms |
+| Web upload | 3884.1 ms | 3754.1 ms |
+| Thumbnail upload | 799.5 ms | 996.2 ms |
+| Claim | 2252.7 ms | 2202.3 ms |
+| Lease renewal | 1865.6 ms | 2062.8 ms |
+| Finalization | 2195.2 ms | 2196.3 ms |
+| Total | 15678.1 ms | 42878.7 ms |
+
+Large download split: response headers 398.3 ms, body consumption 27541.6 ms, about 1.64 MiB/s for the body. Claim, renewal, and finalization stayed near 2 seconds for both file sizes. Those timers cover the whole interactive Prisma transaction, including its callback and commit, not database execution time alone. Two concurrent photos on the same event serialized on the photographer and event `FOR UPDATE` locks. Concurrent claim times were 2215.4 ms and 4470.8 ms. Combined concurrent peak RSS was 349 MB.
+
+Local `.env` uses the Seoul session pooler on port 5432 with `pgbouncer=true`. That is the database the benchmark used.
+
+### Diagnostics prepared, not run
+
+- `scripts/dev-r2-download-diagnostic.js` looks for an existing `READY` original of 40–50 MiB and streams it three times. It stopped because no such object remained after benchmark cleanup. It does not upload.
+- `scripts/dev-r2-download-fixture-diagnostic.js` is the replacement. It uploads `--large`, creates one temporary photographer, `DRAFT` event, and `READY` photo, streams that original three times, then deletes only that run's keys and rows. Not executed.
+- `scripts/dev-db-latency-diagnostic.js` times `$connect`, one `SELECT 1`, and one interactive transaction of six `SELECT 1` statements on a separate Prisma client. It does not write rows. Not executed.
+
+Do not treat the 1.64 MiB/s figure as an R2 service limit or as the Vercel rate until one of the download diagnostics is run and compared. Do not treat the 2 second transactions as slow SQL until the database diagnostic separates round trips from statement execution.
+
+---
+
+## Historical notes worth keeping
+
+- Gate 2 revision 5.2 of `run-gallery-prod-migration.ps1` is the script that was cleared for production: checksum check, 69-test preflight, Tokyo target guard, strict TLS, session-pooler migrate, and a read-only verifier. The migration is no longer pending.
+- An earlier `migrate deploy` reported Prisma `P1001` against port 5432. A later operator run applied and verified the migration. The provisioning CLI then failed closed on URL identity and on a separate `P1001` until the session-pooler URL was set correctly. Those failures did not write the promotion.
+- The first production deploy of `main` did not include `src/app/admin`, so `/admin` returned `X-Matched-Path: /404`. Pushing `389e11a` deployed the portal.
+
+Local test files still present: Gate 2 regression, phase 2A authorization, reconciliation, worker concurrency, phase 2B admin, and private derivative delivery. This document does not restate old pass counts as a fresh run.
+
+---
+
+## Agent boundaries
+
+- Do not run `prisma migrate deploy`, `prisma db push`, or `prisma migrate reset`.
+- Do not edit `prisma/migrations/20261030000000_admin_v1_foundation/migration.sql`.
+- Do not provision or change production administrators unless the operator asks.
+- Do not print database URLs, passwords, or tokens.
+- Next.js 16 `params` and `searchParams` are Promises. Server Components stay the default.
+- The Next.js block in `AGENTS.md` stays intact.
