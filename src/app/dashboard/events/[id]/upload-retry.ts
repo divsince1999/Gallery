@@ -52,6 +52,8 @@ function issue(message: string, action: string, canRetry = true): UploadIssue {
 
 type ActionFailureCode = Extract<Awaited<ReturnType<typeof verifyUpload>>, { success: false }>["code"];
 const actionIssues: Record<ActionFailureCode, UploadIssue> = {
+  EVENT_PHOTO_LIMIT: issue("This event has reached its registered photo limit.", "Only previously registered photos can be recovered without using another slot.", false),
+  EVENT_STORAGE_LIMIT: issue("This photo would exceed the event’s original storage allowance.", "Check the remaining storage. You can still recover previously registered photos.", false),
   INVALID_FILE_METADATA: issue("This file does not meet the upload requirements.",
     "Select a JPEG, PNG, or WebP file up to 50 MiB with a name of at most 255 characters.", false),
   RETRY_METADATA_MISMATCH: issue("This file differs from the registered upload.", "Select the original file for this upload.", false),

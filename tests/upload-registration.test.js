@@ -10,7 +10,7 @@ const ACCOUNT = "33333333-3333-4333-8333-333333333333";
 const FILE = { name: "private-original.jpg", size: 1024, type: "image/jpeg" };
 const KEY = "events/" + EVENT + "/originals/" + PHOTO;
 const SENSITIVE = "postgresql://private.invalid/secret";
-const URL = "https://offline.invalid/put?X-Amz-SignedHeaders=content-type%3Bhost%3Bif-none-match";
+const URL = "https://offline.invalid/put?X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bif-none-match";
 const TEMPORARY = "TEMPORARY_REGISTRATION_FAILURE";
 const UNKNOWN = "UNKNOWN_REGISTRATION_FAILURE";
 const known = (code, meta) => new Prisma.PrismaClientKnownRequestError(SENSITIVE, {
@@ -62,7 +62,8 @@ function fixture(fail, { initialPhoto, elapsedAt = {}, blocked = false, photogra
             assert.match(statement, /"status" IN \('PENDING', 'UPLOADED', 'PROCESSING', 'READY', 'FAILED'\)/);
             assert.match(statement, /RETURNING "id", "originalKey"/);
             const [id, eventId, fileName, fileSize, mimeType, originalKey] = params;
-            assert.deepEqual(params.slice(6), [eventId, fileName, fileSize]);
+            assert.match(statement, /COUNT\(\*\) < \? AND COALESCE\(SUM\("fileSize"\), 0\) \+ \? <= \?/);
+            assert.deepEqual(params.slice(6), [eventId, fileName, fileSize, 3000, fileSize, 10000000000n, eventId]);
             assert.equal(eventId, EVENT);
             assert.equal(originalKey, "events/" + eventId + "/originals/" + id);
             if (byIdentity(eventId, fileName, fileSize).length) return [];
@@ -73,7 +74,7 @@ function fixture(fail, { initialPhoto, elapsedAt = {}, blocked = false, photogra
           assert.match(statement, /FOR UPDATE$/);
           if (statement.includes('FROM "Photographer"')) {
             reached("lockPhotographer", trace);
-            assert.deepEqual(params, [ACCOUNT]);
+            assert.deepEqual(params, [ACCOUNT, 0]);
             return [{ status: photographerStatus }];
           }
           assert.match(statement, /FROM "Event"/);
@@ -122,7 +123,7 @@ function fixture(fail, { initialPhoto, elapsedAt = {}, blocked = false, photogra
     } } },
     "src/lib/auth-guards.ts": { AuthError: class extends Error {}, async requireActivePhotographer() {
       reached("auth");
-      return { id: ACCOUNT };
+      return { id: ACCOUNT, sessionRevision: 0 };
     } },
     "@aws-sdk/s3-request-presigner": { async getSignedUrl(_client, command, options) {
       reached("sign");

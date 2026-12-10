@@ -345,7 +345,7 @@ test("a later exhausted cycle permits a new individual request and clears old ac
 test("dashboard client props omit raw errors and unneeded derivative keys from processing metadata", async () => {
   const owner = "33333333-3333-4333-8333-333333333333";
   const photo = { ...fixturePhotos()[6], updatedAt: new Date(), processingError: "Authorization Bearer secret-token-value",
-    thumbKey: "private-thumb-key", webKey: "private-web-key", width: null, height: null };
+    thumbKey: "private-thumb-key", webKey: "private-web-key", width: null, height: null, fileSize: 1024n };
   const pending = { ...photo, id: "pending-original", status: "PENDING", originalKey: "private-pending-original" };
   const event = { id: EVENT, photographerId: owner, name: "Fixture", publicId: "fixture", isBlocked: false,
     status: "DRAFT", date: new Date(), photos: [photo, pending], photoCount: 0, storageBytes: 0n };
@@ -355,14 +355,14 @@ test("dashboard client props omit raw errors and unneeded derivative keys from p
     "src/lib/auth-guards.ts": { requireActivePhotographer: async () => ({ id: owner }) },
     "src/lib/db.ts": { prisma: { event: { findUnique: async () => event } } },
     "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async () => ({ accepted: false }) },
-    "./BulkUploader": "upload", "./ProcessingDriver": "processing", "./GalleryGrid": "grid", "./PublishToggle": "publish" });
+    "./BulkUploader": "upload", "./ProcessingDriver": "processing", "./GalleryGrid": "grid", "./PublishToggle": "publish", "./EventDeletion": "deletion" });
   const tree = await h.load("src/app/dashboard/events/[id]/page.tsx").default({ params: Promise.resolve({ id: EVENT }) });
   const [processing, upload] = nodes(tree, (n) => n.type === "processing")[0].props.initialPhotos;
   assert.equal(processing.webKey, undefined); assert.equal(processing.thumbKey, undefined);
   assert.doesNotMatch(JSON.stringify(processing), /secret-token-value/);
   assert.equal(upload.canCheckUpload, true);
   assert.equal(upload.originalKey, undefined);
-  assert.doesNotMatch(JSON.stringify(tree), /private-pending-original/);
+  assert.doesNotMatch(JSON.stringify(tree, (_, value) => typeof value === "bigint" ? value.toString() : value), /private-pending-original/);
   assert.equal(nodes(tree, (n) => n.type === "grid")[0].props.photos[0].processingError, undefined);
 });
 test("status responses and unexpected retry errors never forward legacy tokens or SDK strings", async () => {

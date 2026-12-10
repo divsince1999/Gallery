@@ -1,0 +1,7 @@
+/prisma/prod-ca-2021.crt -text
+
+# Preserve the applied byte checksums of the four Commercial Readiness migrations.
+/prisma/migrations/20261208000000_private_gallery_access/migration.sql -text
+/prisma/migrations/20261209000000_event_deletion/migration.sql -text
+/prisma/migrations/20261209010000_event_storage_fencing/migration.sql -text
+/prisma/migrations/20261210000000_photographer_account_recovery/migration.sql -text

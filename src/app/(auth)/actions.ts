@@ -3,8 +3,10 @@
 import { prisma } from "@/lib/db";
 import bcrypt from "bcryptjs";
 import { redirect } from "next/navigation";
+import { PILOT_SIGNUP_CLOSED, publicPhotographerSignupEnabled } from "@/lib/photographer-pilot";
 
 export async function signup(formData: FormData) {
+  if (!publicPhotographerSignupEnabled()) return { error: PILOT_SIGNUP_CLOSED };
   const email = formData.get("email") as string;
   const password = formData.get("password") as string;
   const name = formData.get("name") as string;

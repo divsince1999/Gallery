@@ -7,6 +7,8 @@ import { processingEligibility, terminalLeaseExpired } from "./processing-policy
 import { reconcileEventCounters } from "./event-counters";
 import { processingLog } from "./processing-dispatch";
 import { trackPerformance, type PerformanceContext } from "./performance-diagnostics";
+import { derivativeKeys, fencedDerivativeName } from "./storage-fence-keys";
+import { putStorageWriteMarker } from "./storage-write-marker";
 
 export interface ClaimedPhotoContext {
   photoId: string;
@@ -15,6 +17,7 @@ export interface ClaimedPhotoContext {
   originalKey: string;
   claimedAttempt: number;
   leaseExpiresAt: Date;
+  fencedStorageWrites?: boolean;
 }
 
 export interface FinalizationData {
@@ -108,8 +111,8 @@ export async function claimPhotoProcessing(
 
     // Level 2: Lock Event row FOR UPDATE
     timing.enter("lock_event");
-    const [event] = await tx.$queryRaw<Array<{ id: string; photographerId: string; isBlocked: boolean }>>`
-      SELECT "id", "photographerId", "isBlocked"
+    const [event] = await tx.$queryRaw<Array<{ id: string; photographerId: string; isBlocked: boolean; fencedStorageWrites: boolean }>>`
+      SELECT "id", "photographerId", "isBlocked", "fencedStorageWrites"
       FROM "Event"
       WHERE "id" = ${target.eventId}
       FOR UPDATE
@@ -191,6 +194,7 @@ export async function claimPhotoProcessing(
         originalKey: row.originalKey,
         claimedAttempt: row.processingAttempts,
         leaseExpiresAt: row.processingLeaseExpiresAt,
+        ...(event.fencedStorageWrites ? { fencedStorageWrites: true } : {}),
       },
     };
   }));
@@ -359,9 +363,17 @@ export async function cleanupAttemptDerivatives(
   webKey: string,
   thumbKey: string
 ): Promise<{ webDeleted: boolean; thumbDeleted: boolean }> {
+  function removeAttemptContent(key: string) {
+    // Fenced namespace objects must never be deleted, including by a worker
+    // whose finalization failed before or after event deletion.
+    if (fencedDerivativeName.test(key.slice(key.lastIndexOf("/") + 1))) {
+      return putStorageWriteMarker(R2_PUBLIC_BUCKET_NAME, key, AbortSignal.timeout(10_000));
+    }
+    return r2Client.send(new DeleteObjectCommand({ Bucket: R2_PUBLIC_BUCKET_NAME, Key: key }));
+  }
   const results = await Promise.allSettled([
-    r2Client.send(new DeleteObjectCommand({ Bucket: R2_PUBLIC_BUCKET_NAME, Key: webKey })),
-    r2Client.send(new DeleteObjectCommand({ Bucket: R2_PUBLIC_BUCKET_NAME, Key: thumbKey })),
+    removeAttemptContent(webKey),
+    removeAttemptContent(thumbKey),
   ]);
 
   const [webResult, thumbResult] = results;
@@ -466,8 +478,8 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
 
     // 5. Upload derivatives to public R2 with 45s I/O abort signal
     // Attempt-specific keys prevent cross-worker deletion hazards on superseded attempts
-    const webKey = `events/${context.eventId}/web/${context.photoId}_a${context.claimedAttempt}.webp`;
-    const thumbKey = `events/${context.eventId}/thumbs/${context.photoId}_a${context.claimedAttempt}.webp`;
+    const { webKey, thumbKey } = derivativeKeys(context.eventId, context.photoId, context.claimedAttempt, Boolean(context.fencedStorageWrites));
+    const writeCondition = context.fencedStorageWrites ? { IfNoneMatch: "*" } : {};
 
     enter("web-upload");
     await r2Client.send(
@@ -476,6 +488,7 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
         Key: webKey,
         Body: webBuffer,
         ContentType: "image/webp",
+        ...writeCondition,
       }),
       { abortSignal: AbortSignal.timeout(45_000) }
     );
@@ -487,6 +500,7 @@ export async function processClaimedPhoto(context: ClaimedPhotoContext): Promise
         Key: thumbKey,
         Body: thumbBuffer,
         ContentType: "image/webp",
+        ...writeCondition,
       }),
       { abortSignal: AbortSignal.timeout(45_000) }
     );

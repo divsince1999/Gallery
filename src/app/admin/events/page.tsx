@@ -38,6 +38,7 @@ export default async function AdminEventsCatalogPage({
   }
   if (blockedFilter !== undefined) {
     where.isBlocked = blockedFilter;
+    where.deletionRequestedAt = null;
   }
   if (search) {
     where.OR = [
@@ -155,7 +156,7 @@ export default async function AdminEventsCatalogPage({
                   <th className="px-6 py-3 text-left">Photographer</th>
                   <th className="px-6 py-3 text-left">Status</th>
                   <th className="px-6 py-3 text-left">Photos</th>
-                  <th className="px-6 py-3 text-left">Storage</th>
+                  <th className="px-6 py-3 text-left">READY photo storage</th>
                   <th className="px-6 py-3 text-left">Date</th>
                   <th className="px-6 py-3 text-right">Actions</th>
                 </tr>
@@ -193,7 +194,9 @@ export default async function AdminEventsCatalogPage({
                         >
                           {e.status}
                         </span>
-                        {e.isBlocked && (
+                        {e.deletionRequestedAt ? (
+                          <span className="rounded bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900">Deletion pending</span>
+                        ) : e.isBlocked && (
                           <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200">
                             <ShieldAlert className="h-3 w-3 mr-1" />
                             BLOCKED

@@ -289,6 +289,7 @@ export async function blockEvent(
         UPDATE "Event"
         SET
           "isBlocked" = true,
+          "galleryAccessRevision" = "galleryAccessRevision" + 1,
           "blockedAt" = CURRENT_TIMESTAMP,
           "blockedReason" = ${trimmedReason},
           "updatedAt" = CURRENT_TIMESTAMP
@@ -359,9 +360,10 @@ export async function unblockEvent(
           publicId: string;
           status: string;
           isBlocked: boolean;
+          deletionRequestedAt: Date | null;
         }>
       >`
-        SELECT "id", "photographerId", "name", "publicId", "status", "isBlocked"
+        SELECT "id", "photographerId", "name", "publicId", "status", "isBlocked", "deletionRequestedAt"
         FROM "Event"
         WHERE "id" = ${eventId}
         FOR UPDATE
@@ -370,6 +372,7 @@ export async function unblockEvent(
       if (!event) {
         throw new Error("Target event not found");
       }
+      if (event.deletionRequestedAt) throw new Error("Event deletion is pending");
 
       if (!event.isBlocked) {
         throw new Error("Event is not blocked");
@@ -436,7 +439,7 @@ export async function getAdminMetrics(db: DbClient = defaultPrisma): Promise<Adm
     db.photographer.count({ where: { status: "SUSPENDED" } }),
     db.event.count(),
     db.event.count({ where: { status: "PUBLISHED" } }),
-    db.event.count({ where: { isBlocked: true } }),
+    db.event.count({ where: { isBlocked: true, deletionRequestedAt: null } }),
     db.photo.count(),
     db.photo.count({ where: { status: "READY" } }),
     db.event.aggregate({ _sum: { storageBytes: true } }),

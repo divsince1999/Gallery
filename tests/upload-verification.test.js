@@ -14,8 +14,18 @@ const HEAD = { ContentLength: FILE.size, ContentType: FILE.type };
 const ACTIONS = "src/app/dashboard/events/[id]/actions.ts";
 const RESTRICTED = "OPERATION_RESTRICTED";
 
+test("revocation prevents verification before HEAD and again after a HEAD started with a live session", async () => {
+  const revoked = setup({ accountRevision: 1 });
+  assert.equal((await revoked.verifyUpload(PHOTO)).code, RESTRICTED);
+  assert.equal(revoked.observer.heads, 0);
+  assert.equal((await revoked.generateUploadUrl(EVENT,FILE,PHOTO)).code, RESTRICTED);
+  const inFlight = setup({ head: async () => { inFlight.observer.lockRevision = 1; return HEAD; } });
+  assert.equal((await inFlight.verifyUpload(PHOTO)).code, RESTRICTED);
+  assert.equal(inFlight.observer.updates, 0);
+});
+
 function setup({ photo: overrides, accountId = OWNER, blocked = false, signedIn = true, accountStatus = "ACTIVE",
-  accountRole = "PHOTOGRAPHER", head = async () => HEAD, lookupFailure, forceZeroRows = false,
+  accountRole = "PHOTOGRAPHER", sessionRevision = 0, accountRevision = 0, head = async () => HEAD, lookupFailure, forceZeroRows = false,
   transactionFailure, globals } = {}) {
   const photo = {
     id: PHOTO, eventId: EVENT, originalKey: KEY, fileName: FILE.name, fileSize: BigInt(FILE.size),
@@ -23,17 +33,18 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, signedIn 
     ...overrides,
   };
   const event = { photographerId: OWNER, isBlocked: blocked };
-  const observer = { steps: [], statements: [], heads: 0, ticks: 0, signs: 0, updates: 0, lockStatus: accountStatus };
+  const observer = { steps: [], statements: [], heads: 0, ticks: 0, signs: 0, updates: 0, lockStatus: accountStatus, lockRevision: accountRevision };
   let locked = false;
   let tail = Promise.resolve();
   const tx = {
-    async $queryRaw(parts) {
+    async $queryRaw(parts, ...params) {
       assert.equal(locked, true);
       const sql = parts.join("?");
       if (sql.includes('FROM "Photographer"')) {
         observer.statements.push("lock photographer");
         observer.steps.push("photographer lock");
-        return [{ status: observer.lockStatus }];
+        assert.deepEqual(params, [accountId, sessionRevision]);
+        return observer.lockRevision === sessionRevision ? [{ status: observer.lockStatus }] : [];
       }
       assert.match(sql, /FROM "Event"/);
       observer.statements.push("lock event");
@@ -73,19 +84,19 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, signedIn 
     },
   };
   const db = {
-    photographer: { findUnique: async () => ({ id: accountId, role: accountRole, status: accountStatus }) },
+    photographer: { findUnique: async () => ({ id: accountId, role: accountRole, status: accountStatus, sessionRevision: accountRevision }) },
     photo: { findUnique: forbidden },
     async $queryRaw(parts, ...bindings) {
       assert.equal(locked, false);
       observer.statements.push("scoped lookup");
       const query = Prisma.sql(parts, ...bindings);
-      assert.deepEqual(query.values, [PHOTO, accountId, "PHOTOGRAPHER", "ADMIN"]);
+      assert.deepEqual(query.values, [PHOTO, accountId, "PHOTOGRAPHER", "ADMIN", sessionRevision]);
       assert.match(query.sql, /JOIN "Event" e ON e\."id" = p\."eventId"\s+JOIN "Photographer" ph ON ph\."id" = e\."photographerId"/);
-      assert.match(query.sql, /p\."id" = \? AND ph\."id" = \?\s+AND ph\."status" = 'ACTIVE' AND ph\."role" IN \(\?,\?\)\s+AND NOT e\."isBlocked"/);
+      assert.match(query.sql, /p\."id" = \? AND ph\."id" = \?\s+AND ph\."status" = 'ACTIVE' AND ph\."role" IN \(\?,\?\)\s+AND ph\."sessionRevision" = \?\s+AND NOT e\."isBlocked"/);
       assert.doesNotMatch(query.sql, /email|password|SELECT \*/i);
       if (lookupFailure) throw lookupFailure;
       return photo.eventId === EVENT && accountId === event.photographerId && !event.isBlocked && accountStatus === "ACTIVE" &&
-        ["PHOTOGRAPHER", "ADMIN"].includes(accountRole) ? [{ ...photo }] : [];
+        ["PHOTOGRAPHER", "ADMIN"].includes(accountRole) && accountRevision === sessionRevision ? [{ ...photo }] : [];
     },
     $transaction(work, options) {
       assert.deepEqual({ ...options }, { maxWait: 5000, timeout: 15000 });
@@ -108,7 +119,7 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, signedIn 
   const h = harness({
     "src/lib/db.ts": { prisma: db },
     "src/lib/auth.ts": { authOptions: {} },
-    "next-auth": { getServerSession: async () => signedIn ? { user: { id: accountId } } : null },
+    "next-auth": { getServerSession: async () => signedIn ? { user: { id: accountId, sessionRevision } } : null },
     "src/lib/r2.ts": { R2_BUCKET_NAME: "offline-originals", r2Client: {
       async send(command, { abortSignal }) {
         assert.equal(locked, false);
@@ -127,7 +138,7 @@ function setup({ photo: overrides, accountId = OWNER, blocked = false, signedIn 
         assert.equal(command.input.IfNoneMatch, "*");
         assert.equal(options.expiresIn, 900);
         observer.signs++;
-        return "https://offline.invalid/put?X-Amz-SignedHeaders=content-type%3Bhost%3Bif-none-match";
+        return "https://offline.invalid/put?X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bif-none-match";
       },
     },
     "src/lib/processing-dispatch.ts": {

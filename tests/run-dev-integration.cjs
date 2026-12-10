@@ -51,7 +51,7 @@ async function main() {
     } finally { await db.$disconnect(); }
     return;
   }
-  const allowed = ["phase2a-worker-concurrency.test.js", "phase2a-authorization.test.js", "phase2a-reconciliation.test.js", "private-derivative-delivery.test.js", "phase2b-admin.test.js"];
+  const allowed = ["phase2a-worker-concurrency.test.js", "phase2a-authorization.test.js", "phase2a-reconciliation.test.js", "private-derivative-delivery.test.js", "phase2b-admin.test.js", "gallery-access.test.js", "event-upload-quota.test.js", "photographer-pilot.test.js", "event-deletion.test.js", "storage-fencing.test.js", "account-recovery.test.js"];
   if (!allowed.includes(suite)) throw new Error("Unapproved integration suite");
   console.log("Verified Seoul development target; synthetic storage configuration; streaming sanitized test output.");
   const log = path.join(root, ".next", "cache", "processing-reliability", `${suite}.log`);

@@ -19,6 +19,7 @@ export const authOptions: NextAuthOptions = {
 
         const user = await prisma.photographer.findUnique({
           where: { email: credentials.email },
+          select: { id: true, email: true, name: true, role: true, status: true, passwordHash: true, sessionRevision: true },
         });
 
         if (!user) {
@@ -44,6 +45,7 @@ export const authOptions: NextAuthOptions = {
           name: user.name,
           role: user.role as PhotographerRole,
           status: user.status as AccountStatus,
+          sessionRevision: user.sessionRevision,
         };
       },
     }),
@@ -57,6 +59,7 @@ export const authOptions: NextAuthOptions = {
         token.id = user.id;
         token.role = user.role;
         token.status = user.status;
+        token.sessionRevision = user.sessionRevision;
       }
       return token;
     },
@@ -65,6 +68,7 @@ export const authOptions: NextAuthOptions = {
         session.user.id = token.id;
         session.user.role = token.role;
         session.user.status = token.status;
+        session.user.sessionRevision = token.sessionRevision;
       }
       return session;
     },

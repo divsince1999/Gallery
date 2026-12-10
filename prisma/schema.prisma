@@ -12,6 +12,9 @@ model Photographer {
   id               String     @id @default(uuid())
   email            String     @unique
   passwordHash     String
+  sessionRevision  Int       @default(0)
+  recoveryHash     String?   @unique
+  recoveryExpiresAt DateTime?
   name             String?
   role             String     @default("PHOTOGRAPHER") // CHECK: 'PHOTOGRAPHER' | 'ADMIN'
   status           String     @default("ACTIVE")       // CHECK: 'ACTIVE' | 'SUSPENDED'
@@ -47,6 +50,13 @@ model Event {
   date           DateTime
   status         String       @default("DRAFT") // CHECK: 'DRAFT' | 'PUBLISHED'
   expiryDate     DateTime?
+  deletionRequestedAt DateTime?
+  fencedStorageWrites Boolean @default(false)
+  deletionFenceCursor String?
+
+  // A null hash is link access. Revision changes invalidate gallery sessions.
+  galleryPasswordHash String?
+  galleryAccessRevision Int @default(0)
 
   // Administrative Blocking (Independent from photographer DRAFT/PUBLISHED status)
   isBlocked      Boolean      @default(false)
@@ -65,6 +75,14 @@ model Event {
 
   @@index([photographerId])
   @@index([isBlocked])
+}
+
+model GalleryPasswordAttempt {
+  key      String   @id
+  attempts Int
+  resetAt  DateTime @db.Timestamptz(3)
+
+  @@index([resetAt])
 }
 
 model Photo {

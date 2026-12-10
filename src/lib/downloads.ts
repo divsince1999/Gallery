@@ -2,8 +2,7 @@ import { prisma } from "@/lib/db";
 import { r2Client, R2_BUCKET_NAME } from "@/lib/r2";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-
-const PUBLIC_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+import { canViewGallery, PUBLIC_GALLERY_ID, type GalleryAccessState } from "@/lib/gallery-access";
 
 export interface DownloadResult {
   downloadUrl: string;
@@ -20,70 +19,27 @@ export interface DownloadResult {
  */
 export async function generatePhotoDownloadUrl(
   publicId: string,
-  photoId: string
+  photoId: string,
+  token?: string,
 ): Promise<DownloadResult | null> {
-  // 1. Format validation
-  if (!publicId || typeof publicId !== "string" || !PUBLIC_ID_REGEX.test(publicId)) {
-    return null;
-  }
-  if (!photoId || typeof photoId !== "string") {
-    return null;
-  }
+  if (!PUBLIC_GALLERY_ID.test(publicId) || !photoId || typeof photoId !== "string") return null;
 
-  // 2. Query Event and enforce published, unblocked, and active photographer status
-  const event = await prisma.event.findUnique({
-    where: { publicId },
-    select: {
-      id: true,
-      status: true,
-      isBlocked: true,
-      expiryDate: true,
-      photographer: {
-        select: {
-          status: true,
-        },
-      },
-    },
-  });
-
-  if (
-    !event ||
-    event.status !== "PUBLISHED" ||
-    event.isBlocked ||
-    event.photographer.status !== "ACTIVE"
-  ) {
-    return null;
-  }
-
-  if (event.expiryDate && new Date() > new Date(event.expiryDate)) {
-    return null;
-  }
-
-  // 3. Query Photo and enforce event ownership + READY status
-  const photo = await prisma.photo.findUnique({
-    where: { id: photoId },
-    select: {
-      id: true,
-      eventId: true,
-      status: true,
-      originalKey: true,
-      fileName: true,
-    },
-  });
-
-  if (
-    !photo ||
-    photo.eventId !== event.id ||
-    photo.status !== "READY" ||
-    !photo.originalKey
-  ) {
-    return null;
-  }
+  // Use one snapshot for event admission and photo containment/readiness.
+  const [photo] = await prisma.$queryRaw<Array<GalleryAccessState & { originalKey: string | null; fileName: string }>>`
+    SELECT ph."originalKey", ph."fileName", e."publicId", e."status" AS "eventStatus",
+      e."isBlocked", e."expiryDate", e."galleryAccessRevision",
+      e."galleryPasswordHash" IS NOT NULL AS "isPasswordProtected", p."status" AS "photographerStatus"
+    FROM "Photo" ph JOIN "Event" e ON ph."eventId" = e."id"
+    JOIN "Photographer" p ON e."photographerId" = p."id"
+    WHERE ph."id" = ${photoId} AND e."publicId" = ${publicId} AND ph."status" = 'READY'
+  `;
+  if (!photo?.originalKey || !canViewGallery(photo, token)) return null;
 
   // 4. Generate 5-minute presigned GET URL with Content-Disposition attachment
   const command = new GetObjectCommand({
     Bucket: R2_BUCKET_NAME,
     Key: photo.originalKey,
+    ResponseCacheControl: "private, no-store",
     ResponseContentDisposition: `attachment; filename="${encodeURIComponent(photo.fileName)}"`,
   });
 

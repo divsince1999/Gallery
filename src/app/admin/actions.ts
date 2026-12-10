@@ -18,6 +18,7 @@ const SAFE_DOMAIN_ERRORS: Record<string, string> = {
   "Photographer is already active": "This photographer is already active.",
   "Event is already blocked": "This event is already administratively blocked.",
   "Event is not blocked": "This event is not currently blocked.",
+  "Event deletion is pending": "An event pending deletion cannot be unblocked.",
   "Target photographer not found": "The requested photographer was not found.",
   "Target event not found": "The requested event was not found.",
   "Reason must be between 5 and 500 characters": "Reason must be between 5 and 500 characters.",

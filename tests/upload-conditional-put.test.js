@@ -51,7 +51,7 @@ function registration(signer, status = "PENDING", existingKey = KEY) {
   });
   const h = harness({
     "src/lib/db.ts": { prisma: db },
-    "src/lib/auth-guards.ts": { AuthError: class extends Error {}, requireActivePhotographer: async () => ({ id: OWNER }) },
+    "src/lib/auth-guards.ts": { AuthError: class extends Error {}, requireActivePhotographer: async () => ({ id: OWNER, sessionRevision: 0 }) },
     "src/lib/r2.ts": { r2Client: client, R2_BUCKET_NAME: "offline-originals" },
     "@aws-sdk/client-s3": { PutObjectCommand },
     "@aws-sdk/s3-request-presigner": { getSignedUrl: signer },
@@ -60,17 +60,22 @@ function registration(signer, status = "PENDING", existingKey = KEY) {
   return { run: () => generateUploadUrl(EVENT, FILE, PHOTO), state: () => ({ commits, rollbacks, originalKey: photo.originalKey }) };
 }
 
-test("real SDK presigning binds both browser headers and keeps the 900-second lifetime", async () => {
+test("real SDK presigning binds content length, MIME and write condition for 900 seconds", async () => {
   const signingDate = new Date("2026-11-28T12:00:00Z");
   let alternateSignature;
+  let alternateSizeSignature;
   const r = registration(async (client, command, options) => {
     assert.equal(command.input.Key, KEY);
     assert.equal(command.input.IfNoneMatch, "*");
     assert.equal(command.input.ContentType, FILE.type);
+    assert.equal(command.input.ContentLength, FILE.size);
     const signOptions = { ...options, signingDate };
     const alternate = await getSignedUrl(client,
       new PutObjectCommand({ ...command.input, IfNoneMatch: '"other-condition"' }), signOptions);
     alternateSignature = new URL(alternate).searchParams.get("X-Amz-Signature");
+    const alternateSize = await getSignedUrl(client,
+      new PutObjectCommand({ ...command.input, ContentLength: FILE.size + 1 }), signOptions);
+    alternateSizeSignature = new URL(alternateSize).searchParams.get("X-Amz-Signature");
     return getSignedUrl(client, command, signOptions);
   });
   const result = await r.run();
@@ -79,10 +84,18 @@ test("real SDK presigning binds both browser headers and keeps the 900-second li
   const url = new URL(result.url);
   assert.equal(url.pathname, "/" + KEY);
   assert.equal(url.searchParams.get("X-Amz-Expires"), "900");
-  assert.equal(url.searchParams.get("X-Amz-SignedHeaders"), "content-type;host;if-none-match");
+  assert.equal(url.searchParams.get("X-Amz-SignedHeaders"), "content-length;content-type;host;if-none-match");
   const signature = url.searchParams.get("X-Amz-Signature");
   assert.ok(signature && alternateSignature);
   assert.notEqual(signature, alternateSignature, "changing the condition changes the signature");
+  assert.ok(alternateSizeSignature);
+  assert.notEqual(signature, alternateSizeSignature, "changing the length changes the signature");
+});
+
+test("a presigner response without Content-Length cannot authorize an original", async () => {
+  const r = registration(async () => PUT_URL + "?X-Amz-SignedHeaders=content-type%3Bhost%3Bif-none-match", "PENDING", null);
+  assert.equal((await r.run()).code, "UNKNOWN_REGISTRATION_FAILURE");
+  assert.deepEqual(r.state(), { commits: 0, rollbacks: 1, originalKey: null });
 });
 
 test("an SDK URL without the signed write condition fails safely and rolls back registration", async () => {

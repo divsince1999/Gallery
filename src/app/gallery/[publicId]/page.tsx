@@ -1,11 +1,28 @@
 import { prisma } from "@/lib/db";
+import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
+import { cache } from "react";
+import { canViewGallery, galleryCookieName, galleryIsAvailable, PUBLIC_GALLERY_ID } from "@/lib/gallery-access";
+import { readGalleryGate } from "@/lib/gallery-access-db";
 import ClientGallery from "./ClientGallery";
+import GalleryPasswordForm from "./GalleryPasswordForm";
 
 export const dynamic = "force-dynamic";
 
-const PUBLIC_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+const unavailableMetadata: Metadata = { title: "Gallery unavailable", robots: { index: false, follow: false } };
+const gateForRequest = cache((publicId: string) => PUBLIC_GALLERY_ID.test(publicId) ? readGalleryGate(publicId) : undefined);
+
+function visibleEvent(gate: NonNullable<Awaited<ReturnType<typeof readGalleryGate>>>) {
+  return {
+    id: gate.id,
+    galleryAccessRevision: gate.galleryAccessRevision,
+    status: "PUBLISHED",
+    isBlocked: false,
+    OR: [{ expiryDate: null }, { expiryDate: { gt: new Date() } }],
+    photographer: { status: "ACTIVE" },
+  };
+}
 
 export async function generateMetadata({
   params,
@@ -14,20 +31,16 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { publicId } = await params;
 
-  if (!publicId || typeof publicId !== "string" || !PUBLIC_ID_REGEX.test(publicId)) {
-    return { title: "Gallery Not Found" };
-  }
+  const gate = await gateForRequest(publicId);
+  if (!gate || !galleryIsAvailable(gate)) return unavailableMetadata;
+  if (gate.isPasswordProtected) return { title: "Password-protected gallery", robots: { index: false, follow: false } };
 
-  const event = await prisma.event.findUnique({
-    where: { publicId },
+  const event = await prisma.event.findFirst({
+    where: visibleEvent(gate),
     select: {
       name: true,
-      status: true,
-      isBlocked: true,
-      expiryDate: true,
       photographer: {
         select: {
-          status: true,
           brandKit: {
             select: {
               studioName: true,
@@ -38,24 +51,13 @@ export async function generateMetadata({
     },
   });
 
-  // Security gate: reject non-existent, unpublished, blocked, or suspended events
-  if (
-    !event ||
-    event.status !== "PUBLISHED" ||
-    event.isBlocked ||
-    event.photographer?.status !== "ACTIVE"
-  ) {
-    return { title: "Gallery Not Found" };
-  }
-
-  if (event.expiryDate && new Date() > new Date(event.expiryDate)) {
-    return { title: "Gallery Expired" };
-  }
+  if (!event) return unavailableMetadata;
 
   const studioName = event.photographer?.brandKit?.studioName;
   return {
     title: studioName ? `${event.name} | ${studioName}` : `${event.name} | Gallery`,
-    description: `Private photo gallery for ${event.name}`,
+    description: `Photo gallery for ${event.name}`,
+    robots: { index: false, follow: false },
   };
 }
 
@@ -66,17 +68,30 @@ export default async function PublicGalleryPage({
 }) {
   const { publicId } = await params;
 
-  // Validate publicId format to reject arbitrary or malformed strings immediately
-  if (!publicId || typeof publicId !== "string" || !PUBLIC_ID_REGEX.test(publicId)) {
-    notFound();
+  const gate = await gateForRequest(publicId);
+  if (!gate || !galleryIsAvailable(gate)) notFound();
+
+  const token = gate.isPasswordProtected ? (await cookies()).get(galleryCookieName(publicId))?.value : undefined;
+  if (!canViewGallery(gate, token)) {
+    if (!galleryIsAvailable(gate)) notFound();
+    const brand = await prisma.brandKit.findUnique({
+      where: { photographerId: gate.photographerId },
+      select: { studioName: true, primaryColor: true, accentColor: true },
+    });
+    return <GalleryPasswordForm publicId={publicId} brand={brand} />;
   }
 
-  const event = await prisma.event.findUnique({
-    where: { publicId },
-    include: {
+  // Recheck the admitted revision/state before loading any protected content.
+  const event = await prisma.event.findFirst({
+    where: visibleEvent(gate),
+    select: {
+      name: true,
+      clientName: true,
+      date: true,
+      expiryDate: true,
       photographer: {
-        include: {
-          brandKit: true,
+        select: {
+          brandKit: { select: { studioName: true, logoUrl: true, primaryColor: true, accentColor: true } },
         },
       },
       photos: {
@@ -86,43 +101,19 @@ export default async function PublicGalleryPage({
           id: true,
           thumbKey: true,
           webKey: true,
-          width: true,
-          height: true,
           fileName: true,
         },
       },
     },
   });
 
-  // Guard 1: Non-existent event
-  if (!event) {
-    notFound();
-  }
-
-  // Guard 2: Unpublished event
-  if (event.status !== "PUBLISHED") {
-    notFound();
-  }
-
-  // Guard 3: Administratively blocked event (Independent of DRAFT/PUBLISHED status)
-  if (event.isBlocked) {
-    notFound();
-  }
-
-  // Guard 4: Suspended photographer account
-  if (event.photographer.status !== "ACTIVE") {
-    notFound();
-  }
-
-  // Guard 5: Expired event
-  if (event.expiryDate && new Date() > new Date(event.expiryDate)) {
-    notFound();
-  }
+  if (!event) notFound();
 
   const clientEvent = {
     name: event.name,
     clientName: event.clientName,
     date: event.date.toISOString(),
+    expiryDate: event.expiryDate?.toISOString() ?? null,
   };
 
   const clientBrandKit = event.photographer.brandKit
@@ -137,9 +128,12 @@ export default async function PublicGalleryPage({
   return (
     <ClientGallery
       publicId={publicId}
+      isPasswordProtected={gate.isPasswordProtected}
       event={clientEvent}
       brandKit={clientBrandKit}
-      photos={event.photos}
+      photos={event.photos.map(({ id, fileName, thumbKey, webKey }) => ({
+        id, fileName, hasThumbnail: Boolean(thumbKey), hasPreview: Boolean(webKey),
+      }))}
     />
   );
 }

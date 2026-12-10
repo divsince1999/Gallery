@@ -1,6 +1,7 @@
 import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 import { revalidatePath } from "next/cache";
+import PasswordChangeForm from "./PasswordChangeForm";
 
 async function updateProfile(formData: FormData) {
   "use server";
@@ -10,7 +11,7 @@ async function updateProfile(formData: FormData) {
 
   await prisma.$transaction(async (tx) => {
     const [locked] = await tx.$queryRaw<Array<{ status: string }>>`
-      SELECT "status" FROM "Photographer" WHERE "id" = ${account.id} FOR UPDATE
+      SELECT "status" FROM "Photographer" WHERE "id" = ${account.id} AND "sessionRevision" = ${account.sessionRevision} FOR UPDATE
     `;
     if (!locked || locked.status !== "ACTIVE") {
       throw new Error("Account is suspended");
@@ -25,14 +26,10 @@ async function updateProfile(formData: FormData) {
 }
 
 export default async function ProfilePage() {
-  const account = await requireActivePhotographer();
-
-  const user = await prisma.photographer.findUnique({
-    where: { id: account.id },
-  });
+  const user = await requireActivePhotographer();
 
   return (
-    <div>
+    <div className="space-y-6">
       <h1 className="text-3xl font-bold text-gray-900 mb-6">Profile Settings</h1>
       <div className="bg-white shadow rounded-lg p-6 max-w-2xl">
         <form action={updateProfile} className="space-y-6">
@@ -68,6 +65,7 @@ export default async function ProfilePage() {
           </button>
         </form>
       </div>
+      <PasswordChangeForm />
     </div>
   );
 }

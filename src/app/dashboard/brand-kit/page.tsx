@@ -1,6 +1,7 @@
 import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
-import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import SaveButton from "../SaveButton";
 
 async function updateBrandKit(formData: FormData) {
   "use server";
@@ -24,11 +25,12 @@ async function updateBrandKit(formData: FormData) {
     });
   });
 
-  revalidatePath("/dashboard/brand-kit");
+  redirect("/dashboard/brand-kit?saved=1");
 }
 
-export default async function BrandKitPage() {
+export default async function BrandKitPage({ searchParams }: { searchParams: Promise<{ saved?: string }> }) {
   const account = await requireActivePhotographer();
+  const { saved } = await searchParams;
 
   const brandKit = await prisma.brandKit.findUnique({
     where: { photographerId: account.id },
@@ -36,8 +38,10 @@ export default async function BrandKitPage() {
 
   return (
     <div>
-      <h1 className="text-3xl font-bold text-gray-900 mb-6">Brand Kit</h1>
+      <h1 className="text-3xl font-bold text-gray-900">Brand Kit</h1>
+      <p className="mb-6 mt-2 text-sm text-gray-600">Your studio name and colours appear on all of your client galleries.</p>
       <div className="bg-white shadow rounded-lg p-6 max-w-2xl">
+        {saved === "1" && <p role="status" className="mb-5 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800">Brand kit saved.</p>}
         <form action={updateBrandKit} className="space-y-6">
           <div>
             <label htmlFor="studioName" className="block text-sm font-medium text-gray-700">
@@ -64,12 +68,12 @@ export default async function BrandKitPage() {
                 defaultValue={brandKit?.primaryColor || "#000000"}
                 className="h-10 w-10 border-0 rounded-md shadow-sm p-0 cursor-pointer"
               />
-              <span className="text-gray-500 text-sm">Select your main brand color</span>
+              <span className="text-gray-600 text-sm">Main colour on the gallery header</span>
             </div>
           </div>
           <div>
             <label htmlFor="accentColor" className="block text-sm font-medium text-gray-700">
-              Accent Color (Optional)
+              Accent Color
             </label>
             <div className="mt-1 flex items-center space-x-2">
               <input
@@ -79,15 +83,10 @@ export default async function BrandKitPage() {
                 defaultValue={brandKit?.accentColor || "#ffffff"}
                 className="h-10 w-10 border-0 rounded-md shadow-sm p-0 cursor-pointer"
               />
-              <span className="text-gray-500 text-sm">Select an optional secondary color</span>
+              <span className="text-gray-600 text-sm">Secondary colour on the gallery header</span>
             </div>
           </div>
-          <button
-            type="submit"
-            className="inline-flex justify-center py-2 px-4 border border-transparent shadow-sm text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
-          >
-            Save Brand Kit
-          </button>
+          <SaveButton label="Save Brand Kit" pendingLabel="Saving brand kit…" />
         </form>
       </div>
     </div>

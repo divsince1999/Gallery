@@ -1,6 +1,7 @@
 import { getServerSession } from "next-auth";
 import { authOptions } from "./auth";
 import { prisma } from "./db";
+import { validAccountSessionRevision } from "./account-session";
 
 export const PHOTOGRAPHER_ROLES = ["PHOTOGRAPHER", "ADMIN"] as const;
 export type PhotographerRole = (typeof PHOTOGRAPHER_ROLES)[number];
@@ -12,6 +13,7 @@ export interface AuthenticatedAccount {
   name: string | null;
   role: PhotographerRole;
   status: AccountStatus;
+  sessionRevision: number;
   suspendedAt: Date | null;
   suspensionReason: string | null;
 }
@@ -40,16 +42,17 @@ function isAccountStatus(status: string): status is AccountStatus {
 
 type ObserveAuthStage = (stage: "authenticate" | "lookup_photographer") => void;
 
-/** Resolves identity only. Callers must check the live account and authorize the resource. */
-export async function requireSessionUserId(observe?: ObserveAuthStage): Promise<string> {
+/** Resolves signed claims; callers must check the revision in their live account query. */
+export async function requireSessionIdentity(observe?: ObserveAuthStage) {
   observe?.("authenticate");
   const session = await getServerSession(authOptions);
   const userId = session?.user?.id;
+  const sessionRevision = session?.user?.sessionRevision;
 
-  if (!userId) {
+  if (!userId || !validAccountSessionRevision(sessionRevision)) {
     throw new AuthError("UNAUTHENTICATED", "Authentication required", 401);
   }
-  return userId;
+  return { id: userId, sessionRevision };
 }
 
 /**
@@ -57,16 +60,17 @@ export async function requireSessionUserId(observe?: ObserveAuthStage): Promise<
  * Returns the live database record even if suspended so `/suspended` can inspect status.
  */
 export async function requireAuthenticatedUser(observe?: ObserveAuthStage): Promise<AuthenticatedAccount> {
-  const userId = await requireSessionUserId(observe);
+  const identity = await requireSessionIdentity(observe);
   observe?.("lookup_photographer");
   const account = await prisma.photographer.findUnique({
-    where: { id: userId },
+    where: { id: identity.id },
     select: {
       id: true,
       email: true,
       name: true,
       role: true,
       status: true,
+      sessionRevision: true,
       suspendedAt: true,
       suspensionReason: true,
     },
@@ -74,6 +78,7 @@ export async function requireAuthenticatedUser(observe?: ObserveAuthStage): Prom
 
   if (
     !account ||
+    account.sessionRevision !== identity.sessionRevision ||
     !isPhotographerRole(account.role) ||
     !isAccountStatus(account.status)
   ) {
@@ -86,6 +91,7 @@ export async function requireAuthenticatedUser(observe?: ObserveAuthStage): Prom
     name: account.name,
     role: account.role,
     status: account.status,
+    sessionRevision: account.sessionRevision,
     suspendedAt: account.suspendedAt,
     suspensionReason: account.suspensionReason,
   };

@@ -2,16 +2,17 @@
 
 import { useState, useEffect } from "react";
 import { signIn } from "next-auth/react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 
 import { Suspense } from "react";
 
 function LoginContent() {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const [error, setError] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const registered = searchParams.get("registered");
+  const passwordResult = searchParams.get("password");
 
   // History trap: prevent back navigation to protected dashboard routes after logout.
   // Push a new state on mount so the user can't go back, and re-push on every popstate.
@@ -26,21 +27,27 @@ function LoginContent() {
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const formData = new FormData(e.currentTarget);
     const email = formData.get("email") as string;
     const password = formData.get("password") as string;
 
-    const res = await signIn("credentials", {
-      redirect: false,
-      email,
-      password,
-    });
-
-    if (res?.error) {
-      setError("Invalid email or password");
-    } else {
-      router.push("/dashboard");
-      router.refresh();
+    setIsSubmitting(true);
+    setError("");
+    try {
+      const res = await signIn("credentials", { redirect: false, email, password });
+      if (!res) throw new Error("Empty sign-in response");
+      if (res.error) {
+        setError("Invalid email or password");
+        return;
+      }
+      // The dashboard may have redirected before sign-in. Read the new session
+      // on a fresh request rather than reusing that unauthenticated navigation.
+      window.location.replace("/dashboard");
+    } catch {
+      setError("Couldn’t sign in. Check your connection and try again.");
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -48,13 +55,19 @@ function LoginContent() {
     <div className="min-h-screen flex items-center justify-center bg-gray-50">
       <div className="max-w-md w-full space-y-8 p-8 bg-white shadow rounded-lg">
         <div>
-          <h2 className="mt-6 text-center text-3xl font-extrabold text-gray-900">
+          <Link href="/" className="text-sm font-medium text-blue-700 hover:underline">Back to Gallery</Link>
+          <h1 className="mt-6 text-center text-3xl font-extrabold text-gray-900">
             Log in to your account
-          </h2>
+          </h1>
         </div>
-        <form className="mt-8 space-y-6" onSubmit={handleSubmit}>
+        <form className="mt-8 space-y-6" method="post" onSubmit={handleSubmit}>
+          {(passwordResult === "changed" || passwordResult === "recovered") && (
+            <div role="status" className="rounded bg-green-50 p-2 text-sm text-green-800">
+              Password updated. Sign in with your new password.{passwordResult === "recovered" && " If your account was suspended, it is still suspended."}
+            </div>
+          )}
           {registered && (
-            <div className="text-green-600 text-sm text-center bg-green-50 p-2 rounded">
+            <div role="status" className="text-green-800 text-sm text-center bg-green-50 p-2 rounded">
               Registration successful! Please log in.
             </div>
           )}
@@ -85,21 +98,23 @@ function LoginContent() {
             </div>
           </div>
 
-          {error && <div className="text-red-500 text-sm text-center">{error}</div>}
+          {error && <div role="alert" className="text-red-700 text-sm text-center">{error}</div>}
 
           <div>
             <button
               type="submit"
-              className="group relative w-full flex justify-center py-2 px-4 border border-transparent text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
+              disabled={isSubmitting}
+              className="group relative w-full flex justify-center py-2 px-4 border border-transparent text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-60"
             >
-              Sign in
+              {isSubmitting ? "Signing in…" : "Sign in"}
             </button>
           </div>
           
-          <div className="text-sm text-center">
+          <div className="flex flex-wrap justify-center gap-x-4 gap-y-2 text-center text-sm">
             <Link href="/signup" className="font-medium text-blue-600 hover:text-blue-500">
-              Don&apos;t have an account? Sign up
+              Photographer account access
             </Link>
+            <Link href="/recover" className="font-medium text-blue-600 hover:text-blue-500">Have a recovery code?</Link>
           </div>
         </form>
       </div>

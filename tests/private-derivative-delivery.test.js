@@ -26,6 +26,7 @@ const {
 } = jiti("../src/lib/derivatives");
 
 const { generatePhotoDownloadUrl } = jiti("../src/lib/downloads");
+const { createGallerySession } = jiti("../src/lib/gallery-access");
 const { R2_BUCKET_NAME } = jiti("../src/lib/r2");
 
 const TEST_RUN_ID = `test_pdd_${Date.now()}`;
@@ -469,5 +470,39 @@ describe("Private Derivative Delivery Authorization & Security Test Suite", () =
     const selectQueries = capturedQueries.filter((q) => q.includes("FROM \"Photo\""));
     assert.equal(selectQueries.length, 1, `Expected exactly 1 SELECT query, got ${selectQueries.length}`);
     assert.ok(selectQueries[0].includes("INNER JOIN \"Event\""));
+  });
+
+  it("TC-23: Protected previews and originals require the same current gallery credential; owner and admin still have access", async () => {
+    const previous = process.env.NEXTAUTH_SECRET;
+    process.env.NEXTAUTH_SECRET = require("node:crypto").randomUUID();
+    const publicId = eventA_Published.publicId;
+    const photoId = photoA_Ready.id;
+    try {
+      const changed = await prisma.event.update({
+        where: { id: eventA_Published.id },
+        data: { galleryPasswordHash: "$2b$12$" + "A".repeat(53), galleryAccessRevision: { increment: 1 } },
+        select: { galleryAccessRevision: true },
+      });
+      const { value } = createGallerySession({
+        publicId, eventStatus: "PUBLISHED", isBlocked: false, expiryDate: null,
+        photographerStatus: "ACTIVE", isPasswordProtected: true, ...changed,
+      });
+      const denied = await getPublicDerivativeUrl(publicId, photoId, "thumb");
+      assert.equal(denied.status, 404);
+      assert.equal(await generatePhotoDownloadUrl(publicId, photoId), null);
+      assert.equal((await getPublicDerivativeUrl(publicId, photoId, "web", value)).success, true);
+      assert.ok(await generatePhotoDownloadUrl(publicId, photoId, value));
+      assert.equal((await getPublicDerivativeUrl(eventB_Published.publicId, photoId, "web", value)).status, 404);
+      assert.equal(await generatePhotoDownloadUrl(eventB_Published.publicId, photoId, value), null);
+
+      await prisma.event.update({ where: { id: eventA_Published.id }, data: { galleryAccessRevision: { increment: 1 } } });
+      assert.equal((await getPublicDerivativeUrl(publicId, photoId, "web", value)).status, 404);
+      assert.equal(await generatePhotoDownloadUrl(publicId, photoId, value), null);
+      assert.equal((await getDashboardDerivativeUrl(userA.id, eventA_Published.id, photoId, "web")).success, true);
+      assert.equal((await getAdminDerivativeUrl(eventA_Published.id, photoId, "web")).success, true);
+    } finally {
+      if (previous === undefined) delete process.env.NEXTAUTH_SECRET;
+      else process.env.NEXTAUTH_SECRET = previous;
+    }
   });
 });

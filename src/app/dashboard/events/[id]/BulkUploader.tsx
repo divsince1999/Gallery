@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useDropzone, type FileRejection } from "react-dropzone";
+import { useRouter } from "next/navigation";
 import { UploadCloud, XCircle, CheckCircle, AlertCircle, RefreshCw, Loader2, Image as ImageIcon } from "lucide-react";
 import { finalUploadIssue, MAX_UPLOAD_ATTEMPTS, runUploadAttempt, uploadRetryDelay,
   type UploadIssue, type UploadResume, type UploadStage } from "./upload-retry";
@@ -28,6 +29,8 @@ function uploadInProgress(file: QueuedFile) {
 }
 
 export default function BulkUploader({ eventId }: { eventId: string }) {
+  const router = useRouter();
+  const wasUploading = useRef(false);
   // Authoritative scheduler state
   const filesRef = useRef<QueuedFile[]>([]);
   const activeUploadsRef = useRef<Set<string>>(new Set());
@@ -36,6 +39,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
   // React state purely for rendering
   const [files, setFiles] = useState<QueuedFile[]>([]);
   const [hasRejectedFiles, setHasRejectedFiles] = useState(false);
+  const hasInProgress = files.some(uploadInProgress);
   const queueProcessorRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const processQueueRef = useRef<(() => void) | null>(null);
   const lifetimeRef = useRef<AbortController | null>(null);
@@ -55,6 +59,13 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
   const overallProgress = totalBytesSelected > 0 
     ? Math.round((totalBytesUploaded / totalBytesSelected) * 100) 
     : 0;
+
+  // Refresh the server-read quota summary once the batch settles, including
+  // batches that reserved an original but could not finish transferring it.
+  useEffect(() => {
+    if (wasUploading.current && !hasInProgress) router.refresh();
+    wasUploading.current = hasInProgress;
+  }, [hasInProgress, router]);
 
   const reportUploadActivity = useCallback((photoId: string, active: boolean) => {
     const ids = activePhotoIdsRef.current;
@@ -241,20 +252,20 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
   });
 
   return (
-    <div className="bg-white p-6 rounded-lg shadow border border-gray-200 mt-8">
-      <h2 className="text-xl font-semibold mb-4 text-gray-900">Upload Photos (Bulk)</h2>
-      <p className="mb-4 text-sm text-gray-600">Photo processing is tracked separately above; 100% transferred does not mean READY. Keep this page open while originals are queued, uploading, verifying, or waiting to retry.</p>
+    <div id="upload-photos" className="scroll-mt-4 rounded-lg border border-gray-200 bg-white p-4 shadow sm:p-6">
+      <h2 className="mb-2 text-xl font-semibold text-gray-900">Upload photos</h2>
+      <p className="mb-4 text-sm text-gray-600">Keep this page open until uploads finish. 100% transferred does not mean READY: check <a href="#processing-heading" className="font-medium text-blue-700 underline">Photo processing</a> to see which photos clients can view.</p>
       
       <div 
-        {...getRootProps()} 
-        className={`border-2 border-dashed rounded-lg p-10 text-center cursor-pointer transition-colors ${
+        {...getRootProps({ role: "button", "aria-label": "Choose photos" })}
+        className={`cursor-pointer rounded-lg border-2 border-dashed p-5 text-center transition-colors focus-visible:ring-2 focus-visible:ring-blue-500 sm:p-8 ${
           isDragActive ? 'border-blue-500 bg-blue-50' : 'border-gray-300 hover:border-gray-400'
         }`}
       >
         <input {...getInputProps()} />
         <UploadCloud className="mx-auto h-12 w-12 text-gray-400 mb-3" />
-        <p className="text-gray-600 font-medium">Drag & drop photos here, or click to select files</p>
-        <p className="text-sm text-gray-500 mt-1">Supports JPEG, PNG, WebP</p>
+        <p className="font-medium text-blue-700">Choose photos</p>
+        <p className="mt-1 text-sm text-gray-600">Or drop JPEG, PNG or WebP photos here · up to 50 MB each</p>
       </div>
       {hasRejectedFiles && (
         <p role="alert" className="mt-2 text-sm text-red-700">Some files could not be added. Select JPEG, PNG, or WebP images.</p>
@@ -263,7 +274,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
       {totalSelected > 0 && (
         <div className="mt-8 space-y-6">
           <div className="bg-gray-50 p-4 rounded-lg border border-gray-200 sticky top-0 z-10 shadow-sm">
-            <div className="flex justify-between items-end mb-2">
+            <div className="mb-2 flex flex-wrap items-end justify-between gap-2">
               <div>
                 <h3 className="font-medium text-gray-900">Upload Progress</h3>
                 <p className="text-sm text-gray-500">
@@ -317,7 +328,7 @@ export default function BulkUploader({ eventId }: { eventId: string }) {
                     </div>
                   </div>
                   
-                  <div className="flex items-center space-x-4 flex-shrink-0 ml-4 w-32 justify-end">
+                  <div className="ml-2 flex shrink-0 items-center justify-end gap-2 sm:ml-4 sm:w-32">
                     {(f.status === "REGISTERING" || f.status === "UPLOADING" || f.status === "VERIFYING") && (
                       <div className="flex items-center text-blue-600 text-sm">
                         <Loader2 className="w-4 h-4 mr-2 animate-spin flex-shrink-0" />

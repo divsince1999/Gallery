@@ -430,7 +430,7 @@ test("verifyUpload commits PENDING -> UPLOADED before failed dispatch; duplicate
         ? [{ status: "ACTIVE" }] : [{ id: EVENT, photographerId: OWNER, isBlocked: false }],
         photo: { findUnique, updateMany: async (args) => { assert.equal(args.where.status, "PENDING"); assert.equal(args.data.status, "UPLOADED"); return { count: changed }; } } }); order.push("commit"); return result; } };
     const h = harness({ "src/lib/db.ts": { prisma: db },
-      "src/lib/auth-guards.ts": { requireSessionUserId: async () => OWNER, PHOTOGRAPHER_ROLES: ["PHOTOGRAPHER", "ADMIN"] },
+      "src/lib/auth-guards.ts": { requireSessionIdentity: async () => ({ id: OWNER, sessionRevision: 0 }), PHOTOGRAPHER_ROLES: ["PHOTOGRAPHER", "ADMIN"] },
       "src/lib/r2.ts": { r2Client: { send: async (command) => { assert.equal(command.kind, "HeadObjectCommand"); order.push("head");
         return { ContentLength: 100, ContentType: "image/jpeg" }; } } },
       "@aws-sdk/s3-request-presigner": {},
@@ -490,7 +490,7 @@ function statusFixture(steps, accountStatus = "ACTIVE", { authFailure, sessionFa
     assert.equal(where.id, OWNER);
     s.calls.push({ accountLookup: true });
     if (authFailure) throw authFailure;
-    return { id: OWNER, role: "PHOTOGRAPHER", status: accountStatus };
+    return { id: OWNER, role: "PHOTOGRAPHER", status: accountStatus, sessionRevision: 0 };
   } };
   s.db.photo.findMany = forbidden;
   class StatusClock extends Date { static now() { return STATUS_NOW; } }
@@ -499,7 +499,7 @@ function statusFixture(steps, accountStatus = "ACTIVE", { authFailure, sessionFa
     "src/lib/auth.ts": { authOptions: {} },
     "next-auth": { getServerSession: async () => {
       if (sessionFailure) throw sessionFailure;
-      return accountStatus === null ? null : { user: { id: OWNER } };
+      return accountStatus === null ? null : { user: { id: OWNER, sessionRevision: 0 } };
     } },
     "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async (id) => { ticks.push(id); }, processingLog() {} },
   }, env, { Date: StatusClock });
@@ -820,7 +820,7 @@ test("owner detail reads matching stored counters and still triggers recovery; r
       "src/lib/processing-dispatch.ts": { dispatchProcessingTick: async () => { order.push("tick"); return { accepted: true }; } },
       "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" }, "next/navigation": { notFound: forbidden },
       "next/link": "link", "lucide-react": new Proxy({}, { get: () => "icon" }),
-      "./BulkUploader": "uploader", "./ProcessingDriver": "driver", "./GalleryGrid": "grid", "./PublishToggle": "toggle", "./EventBlockControl": "block",
+      "./BulkUploader": "uploader", "./ProcessingDriver": "driver", "./GalleryGrid": "grid", "./PublishToggle": "toggle", "./EventBlockControl": "block", "./EventDeletion": "deletion",
     });
     const page = h.load(admin ? "src/app/admin/events/[id]/page.tsx" : "src/app/dashboard/events/[id]/page.tsx").default;
     const tree = await page({ params: Promise.resolve({ id: EVENT }), searchParams: Promise.resolve({}) });

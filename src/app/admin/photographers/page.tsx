@@ -1,6 +1,7 @@
 import { requireAdmin } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
 import { parsePaginationParams } from "@/lib/pagination";
+import { publicPhotographerSignupEnabled, retainedEventLimit } from "@/lib/photographer-pilot";
 import Link from "next/link";
 import { Users, Search, ChevronLeft, ChevronRight, ShieldCheck, User } from "lucide-react";
 import type { Prisma } from "@prisma/client";
@@ -54,6 +55,7 @@ export default async function AdminPhotographersPage({
   ]);
 
   const totalPages = Math.ceil(totalCount / limit) || 1;
+  const eventLimit = retainedEventLimit();
 
   return (
     <div className="space-y-6">
@@ -67,7 +69,11 @@ export default async function AdminPhotographersPage({
           <p className="text-sm text-gray-500 mt-1">
             Total registered accounts: {totalCount} {search ? `(matching "${search}")` : ""}
           </p>
+          <p className="text-sm text-gray-600">Public registration is {publicPhotographerSignupEnabled() ? "open" : "closed"}.</p>
         </div>
+        <Link href="/admin/photographers/new" className="self-start rounded-md bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700 sm:self-auto">
+          Admit photographer
+        </Link>
       </div>
 
       {/* Filter and Search Bar */}
@@ -139,7 +145,7 @@ export default async function AdminPhotographersPage({
                   <th className="px-6 py-3 text-left">Photographer</th>
                   <th className="px-6 py-3 text-left">Role</th>
                   <th className="px-6 py-3 text-left">Status</th>
-                  <th className="px-6 py-3 text-left">Events</th>
+                  <th className="px-6 py-3 text-left">Retained events</th>
                   <th className="px-6 py-3 text-left">Created</th>
                   <th className="px-6 py-3 text-right">Actions</th>
                 </tr>
@@ -181,7 +187,7 @@ export default async function AdminPhotographersPage({
                         )}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-600">
-                        {p._count.events} events
+                        {p._count.events} of {eventLimit ?? "—"}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-xs text-gray-500">
                         {p.createdAt.toLocaleDateString()}

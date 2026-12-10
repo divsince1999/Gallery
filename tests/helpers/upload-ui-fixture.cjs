@@ -70,6 +70,7 @@ function uploadUI(component, { eventId, generateUploadUrl, verifyUpload }) {
       return { getRootProps: () => ({}), getInputProps: () => ({ type: "file" }) };
     } },
     "./actions": { generateUploadUrl, verifyUpload },
+    "next/navigation": { useRouter: () => ({ refresh() {} }) },
   }, {}, {
     XMLHttpRequest: MockXHR,
     Date: FixtureDate,

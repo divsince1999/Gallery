@@ -11,37 +11,37 @@ import {
   MessageCircle,
   Download,
   QrCode,
-  AlertTriangle,
 } from "lucide-react";
 import QRCode from "qrcode";
 import { togglePublishEvent } from "./actions";
 
 interface PublishToggleProps {
   eventId: string;
-  initialStatus: "DRAFT" | "PUBLISHED";
+  isPublished: boolean;
   publicId: string;
   eventName: string;
   clientName?: string;
-  expiryDate?: string | null;
-  isBlocked?: boolean;
-  blockedReason?: string | null;
+  isExpired: boolean;
+  isBlocked: boolean;
+  hasReadyPhotos: boolean;
+  isPasswordProtected: boolean;
 }
 
 const emptySubscribe = () => () => {};
 
 export default function PublishToggle({
   eventId,
-  initialStatus,
+  isPublished,
   publicId,
   eventName,
   clientName,
-  expiryDate,
-  isBlocked = false,
-  blockedReason,
+  isExpired,
+  isBlocked,
+  hasReadyPhotos,
+  isPasswordProtected,
 }: PublishToggleProps) {
-  const [status, setStatus] = useState<"DRAFT" | "PUBLISHED">(initialStatus);
   const [isLoading, setIsLoading] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
 
@@ -51,16 +51,13 @@ export default function PublishToggle({
     () => ""
   );
 
-  const isPublished = status === "PUBLISHED";
-  const isExpired = Boolean(expiryDate && new Date() > new Date(expiryDate));
-
-  const publicUrl = origin
-    ? `${origin}/gallery/${publicId}`
-    : `/gallery/${publicId}`;
+  const canShare = isPublished && !isExpired && !isBlocked;
+  const canToggle = !isBlocked && (isPublished || (!isExpired && hasReadyPhotos));
+  const publicUrl = origin ? `${origin}/gallery/${publicId}` : "";
 
   // Generate high-resolution QR code encoding public gallery URL
   useEffect(() => {
-    if (!publicUrl) return;
+    if (!canShare || !publicUrl) return;
     let active = true;
     QRCode.toDataURL(publicUrl, {
       width: 400,
@@ -79,56 +76,44 @@ export default function PublishToggle({
     return () => {
       active = false;
     };
-  }, [publicUrl]);
+  }, [canShare, publicUrl]);
 
   const handleToggle = async () => {
     setIsLoading(true);
     setErrorMessage(null);
+    setCopyStatus("idle");
     const targetStatus = isPublished ? "DRAFT" : "PUBLISHED";
 
     try {
       const res = await togglePublishEvent(eventId, targetStatus);
-      if (res.status === "DRAFT" || res.status === "PUBLISHED") {
-        setStatus(res.status);
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to update status";
-      setErrorMessage(msg);
+      if (!res.success) setErrorMessage(res.message);
+    } catch {
+      setErrorMessage("Couldn’t change gallery visibility. Refresh the event and try again.");
     } finally {
       setIsLoading(false);
     }
   };
 
   const handleCopy = async () => {
-    if (!isPublished) return;
+    if (!canShare || !publicUrl) return;
     try {
       await navigator.clipboard.writeText(publicUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setCopyStatus("copied");
     } catch {
-      setCopied(false);
+      setCopyStatus("failed");
     }
   };
 
   const clientGreeting =
     clientName && clientName.trim() ? `Hi ${clientName.trim()}` : "Hi";
-  const whatsappMessage = `${clientGreeting}, your photos for "${eventName}" are ready to view! Check them out here: ${publicUrl}`;
+  const whatsappMessage = `${clientGreeting}, your photos for "${eventName}" are ready to view! Check them out here: ${publicUrl}${isPasswordProtected ? " I’ll send the gallery password separately." : ""}`;
   const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(whatsappMessage)}`;
   const qrFileName = `gallery-qr-${eventName.toLowerCase().replace(/[^a-z0-9_-]/g, "-")}-${publicId.slice(0, 8)}.png`;
 
   return (
-    <div className="bg-white shadow rounded-lg p-5 border border-gray-200">
+    <section aria-label="Gallery visibility and sharing" className="rounded-lg border border-gray-200 bg-white p-4 shadow sm:p-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-center space-x-3">
-          <div
-            className={`w-3 h-3 rounded-full ${
-              !isPublished
-                ? "bg-amber-400"
-                : isExpired
-                ? "bg-rose-500"
-                : "bg-green-500 animate-pulse"
-            }`}
-          />
           <div>
             <span className="text-xs font-semibold uppercase tracking-wider text-gray-500">
               Gallery Visibility
@@ -136,19 +121,10 @@ export default function PublishToggle({
             <div className="flex items-center space-x-2">
               <span
                 id="gallery-status-badge"
-                className={`font-semibold text-base ${
-                  !isPublished
-                    ? "text-amber-700"
-                    : isExpired
-                    ? "text-rose-700"
-                    : "text-green-700"
-                }`}
+                role="status"
+                className={`font-semibold text-base ${canShare ? "text-green-700" : "text-gray-800"}`}
               >
-                {!isPublished
-                  ? "Draft (Unpublished)"
-                  : isExpired
-                  ? "Published (Expired)"
-                  : "Published (Public)"}
+                {isBlocked ? "Blocked" : isExpired ? "Expired" : isPublished ? "Published" : "Draft"}
               </span>
             </div>
           </div>
@@ -158,8 +134,7 @@ export default function PublishToggle({
           <button
             id="toggle-publish-button"
             type="button"
-            disabled={isLoading || isBlocked}
-            title={isBlocked ? "This event is administratively blocked" : undefined}
+            disabled={isLoading || !canToggle}
             onClick={handleToggle}
             className={`inline-flex items-center px-4 py-2 border text-sm font-medium rounded-md shadow-sm transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 ${
               isPublished
@@ -188,71 +163,33 @@ export default function PublishToggle({
       </div>
 
       {errorMessage && (
-        <div className="mt-3 text-sm text-red-600">
-          Error: {errorMessage}
+        <div role="alert" className="mt-3 text-sm text-red-700">
+          {errorMessage}
         </div>
       )}
 
-      {isBlocked && (
-        <div className="mt-4 p-4 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
-          <strong>Administrative Restriction:</strong> This event is blocked and cannot be published. {blockedReason ? `Reason: ${blockedReason}` : ""}
-        </div>
+      {!isBlocked && isExpired && <p className="mt-3 text-sm text-rose-800">Clients can’t open this gallery. Edit the expiry date to make it available again{isPublished ? "." : ", then publish it."}</p>}
+      {!isBlocked && !isExpired && !isPublished && (
+        <p id="unpublished-warning-banner" className="mt-3 text-sm text-gray-700">
+          {hasReadyPhotos ? "Check your gallery preview before publishing. Only ready photos will appear." : "Upload photos and wait for at least one to be ready before publishing."}
+        </p>
       )}
-      {/* Warning when Unpublished (Draft) */}
-      {!isPublished && (
-        <div
-          id="unpublished-warning-banner"
-          className="mt-4 p-4 bg-amber-50 border border-amber-200 rounded-lg"
-        >
-          <div className="flex items-start">
-            <AlertTriangle className="w-5 h-5 text-amber-600 mt-0.5 mr-3 flex-shrink-0" />
-            <div>
-              <h4 className="text-sm font-semibold text-amber-900">
-                Gallery is Unpublished (Draft)
-              </h4>
-              <p className="mt-1 text-xs text-amber-700 leading-relaxed">
-                Sharing options (Copy Link, WhatsApp Share, and QR Code) are disabled while this gallery is in Draft mode. Publish the gallery above to enable sharing and allow your client to view and download photos.
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
+      {!isBlocked && !isExpired && <p className="mt-3 text-sm text-gray-700">
+        {isPasswordProtected
+          ? "Password protected. Clients need the link or QR code and the password to view and download originals. Send the password separately."
+          : `${isPublished ? "Anyone" : "Once published, anyone"} with the link or QR code can view and download originals without signing in. Share only with your client’s consent.`}
+        {isPublished && " Unpublishing disables the gallery link. Already issued photo links can work briefly, and downloads can’t be recalled."}
+      </p>}
 
-      {/* Warning when Expired */}
-      {isPublished && isExpired && (
-        <div
-          id="expired-warning-banner"
-          className="mt-4 p-4 bg-rose-50 border border-rose-200 rounded-lg"
-        >
-          <div className="flex items-start">
-            <AlertTriangle className="w-5 h-5 text-rose-600 mt-0.5 mr-3 flex-shrink-0" />
-            <div>
-              <h4 className="text-sm font-semibold text-rose-900">
-                Gallery Has Expired
-              </h4>
-              <p className="mt-1 text-xs text-rose-700 leading-relaxed">
-                This gallery reached its expiration date on {new Date(expiryDate!).toLocaleDateString()}. Even though the gallery is published, visitors currently receive a 404 error when opening this link or downloading photos. Extend the expiry date in event details to restore client access.
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Shareable Link & QR Section when Published */}
-      {isPublished ? (
+      {canShare && publicUrl && (
         <div className="mt-4 pt-4 border-t border-gray-100 space-y-4">
           <div>
-            <div className="flex items-center justify-between">
-              <label
+            <label
                 htmlFor="public-gallery-url-input"
                 className="block text-xs font-semibold uppercase tracking-wider text-gray-600"
               >
                 Client Gallery Link
-              </label>
-              <span className="text-xs text-gray-400">
-                Publicly accessible without login
-              </span>
-            </div>
+            </label>
 
             {/* URL Input & Direct Copy */}
             <div className="mt-1.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -261,8 +198,9 @@ export default function PublishToggle({
                 type="text"
                 readOnly
                 value={publicUrl}
-                className="flex-1 text-sm font-mono bg-gray-50 border border-gray-300 text-gray-800 rounded-md px-3 py-2 select-all focus:outline-none focus:ring-2 focus:ring-blue-500"
-                onClick={(e) => (e.target as HTMLInputElement).select()}
+                className="min-w-0 flex-1 text-sm font-mono bg-gray-50 border border-gray-300 text-gray-800 rounded-md px-3 py-2 select-all focus:outline-none focus:ring-2 focus:ring-blue-500"
+                onFocus={(e) => e.currentTarget.select()}
+                onClick={(e) => e.currentTarget.select()}
               />
               <button
                 id="copy-gallery-link-btn"
@@ -271,7 +209,7 @@ export default function PublishToggle({
                 className="inline-flex items-center justify-center px-4 py-2 border border-gray-300 shadow-sm text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition-colors"
                 title="Copy client gallery link"
               >
-                {copied ? (
+                {copyStatus === "copied" ? (
                   <>
                     <Check className="w-4 h-4 mr-1.5 text-green-600" />
                     <span className="text-green-600 font-semibold">Copied!</span>
@@ -284,6 +222,9 @@ export default function PublishToggle({
                 )}
               </button>
             </div>
+            <p role="status" className={copyStatus === "failed" ? "mt-2 text-sm text-gray-700" : "sr-only"}>
+              {copyStatus === "failed" ? "Couldn’t copy automatically. Select and copy the link above." : copyStatus === "copied" ? "Gallery link copied." : ""}
+            </p>
           </div>
 
           {/* Quick Sharing Action Buttons */}
@@ -361,13 +302,7 @@ export default function PublishToggle({
             </div>
           </div>
         </div>
-      ) : (
-        <div className="mt-3 pt-3 border-t border-gray-100">
-          <p className="text-xs text-gray-400 italic">
-            Sharing links and QR code will appear here once the gallery is published.
-          </p>
-        </div>
       )}
-    </div>
+    </section>
   );
 }

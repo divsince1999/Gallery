@@ -24,6 +24,7 @@ function setMockSession(user) {
         name: user.name,
         role: user.role,
         status: user.status,
+        sessionRevision: user.sessionRevision ?? 0,
       },
     }
     : null;

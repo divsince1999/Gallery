@@ -2,8 +2,8 @@ import { prisma } from "@/lib/db";
 import { r2Client, R2_PUBLIC_BUCKET_NAME } from "@/lib/r2";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { canViewGallery, PUBLIC_GALLERY_ID, type GalleryAccessState } from "@/lib/gallery-access";
 
-const PUBLIC_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DERIVATIVE_KEY_REGEX = /^events\/[a-zA-Z0-9_-]+\/(thumbs|web)\/[a-zA-Z0-9_.-]+\.webp$/;
 
@@ -39,16 +39,11 @@ export type DerivativeResult =
   | { success: true; url: string }
   | { success: false; status: 400 | 401 | 403 | 404 | 500; error: string };
 
-interface PublicAuthorizedPhotoRow {
+interface PublicAuthorizedPhotoRow extends GalleryAccessState {
   photoId: string;
   photoStatus: string;
   thumbKey: string | null;
   webKey: string | null;
-  publicId: string;
-  eventStatus: string;
-  isBlocked: boolean;
-  expiryDate: Date | null;
-  photographerStatus: string;
 }
 
 interface DashboardAuthorizedPhotoRow {
@@ -72,7 +67,7 @@ interface AdminAuthorizedPhotoRow {
 }
 
 /**
- * Validates public bearer-link access to an event derivative.
+ * Validates gallery access to an event derivative.
  * Executes a single parameterized SQL query joining Photo, Event, and Photographer.
  * Requires:
  * 1. Valid publicId and photoId formats
@@ -84,9 +79,10 @@ interface AdminAuthorizedPhotoRow {
 export async function getPublicDerivativeUrl(
   publicId: string,
   photoId: string,
-  derivativeType: string | null
+  derivativeType: string | null,
+  token?: string,
 ): Promise<DerivativeResult> {
-  if (!publicId || typeof publicId !== "string" || !PUBLIC_ID_REGEX.test(publicId)) {
+  if (!publicId || typeof publicId !== "string" || !PUBLIC_GALLERY_ID.test(publicId)) {
     return { success: false, status: 404, error: "Not Found" };
   }
   if (!photoId || typeof photoId !== "string" || !UUID_REGEX.test(photoId)) {
@@ -109,11 +105,14 @@ export async function getPublicDerivativeUrl(
         e."status" AS "eventStatus",
         e."isBlocked" AS "isBlocked",
         e."expiryDate" AS "expiryDate",
+        e."galleryPasswordHash" IS NOT NULL AS "isPasswordProtected",
+        e."galleryAccessRevision",
         p."status" AS "photographerStatus"
       FROM "Photo" ph
       INNER JOIN "Event" e ON ph."eventId" = e."id"
       INNER JOIN "Photographer" p ON e."photographerId" = p."id"
       WHERE ph."id" = ${photoId}
+        AND e."deletionRequestedAt" IS NULL
       LIMIT 1;
     `;
 
@@ -128,18 +127,7 @@ export async function getPublicDerivativeUrl(
       return { success: false, status: 404, error: "Not Found" };
     }
 
-    // Event publication and administrative block guards
-    if (photo.eventStatus !== "PUBLISHED" || photo.isBlocked) {
-      return { success: false, status: 404, error: "Not Found" };
-    }
-
-    // Event expiry guard
-    if (photo.expiryDate && new Date() > new Date(photo.expiryDate)) {
-      return { success: false, status: 404, error: "Not Found" };
-    }
-
-    // Owning photographer status guard
-    if (photo.photographerStatus !== "ACTIVE") {
+    if (!canViewGallery(photo, token)) {
       return { success: false, status: 404, error: "Not Found" };
     }
 
@@ -204,6 +192,7 @@ export async function getDashboardDerivativeUrl(
       INNER JOIN "Event" e ON ph."eventId" = e."id"
       INNER JOIN "Photographer" p ON e."photographerId" = p."id"
       WHERE ph."id" = ${photoId}
+        AND e."deletionRequestedAt" IS NULL
       LIMIT 1;
     `;
 
@@ -280,6 +269,7 @@ export async function getAdminDerivativeUrl(
       FROM "Photo" ph
       INNER JOIN "Event" e ON ph."eventId" = e."id"
       WHERE ph."id" = ${photoId}
+        AND e."deletionRequestedAt" IS NULL
       LIMIT 1;
     `;
 

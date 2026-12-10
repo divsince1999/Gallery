@@ -85,6 +85,14 @@ export default async function AdminEventDetailPage({
     notFound();
   }
 
+  if (event.deletionRequestedAt) return (
+    <div className="space-y-4">
+      <Link href="/admin/events" className="text-sm font-medium text-blue-700 hover:underline">Back to events</Link>
+      <h1 className="break-words text-2xl font-bold text-gray-900">{event.name}</h1>
+      <p className="rounded-md bg-amber-50 p-4 text-sm text-amber-950">Deletion pending. Publication, storage access and unblocking are disabled. The event still occupies its owner’s slot.</p>
+    </div>
+  );
+
   const counters = await reconcileEventCountersForRead(id);
   if (!counters) notFound();
   Object.assign(event, counters);
@@ -187,10 +195,11 @@ export default async function AdminEventDetailPage({
 
         <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-sm">
           <div className="flex items-center justify-between text-gray-500">
-            <span className="text-xs font-medium uppercase tracking-wider">Storage Consumed</span>
+            <span className="text-xs font-medium uppercase tracking-wider">READY photo storage</span>
             <HardDrive className="h-4 w-4 text-indigo-600" />
           </div>
           <p className="text-2xl font-bold text-gray-900 mt-2">{formatBytes(event.storageBytes)}</p>
+          <p className="mt-1 text-xs text-gray-600">Originals and derivatives of ready photos only</p>
         </div>
 
         <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-sm sm:col-span-2">

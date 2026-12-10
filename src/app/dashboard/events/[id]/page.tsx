@@ -1,15 +1,22 @@
 import { dispatchProcessingTick } from "@/lib/processing-dispatch";
 import { matchesReadyPhotoCounters, repairOwnerEventCounters } from "@/lib/event-counters";
 import { safeProcessingError } from "@/lib/processing-status";
+import { formatEventDate, formatGalleryExpiry } from "@/lib/gallery-dates";
 import { requireActivePhotographer } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
+import { summarizeOriginalUsage } from "@/lib/upload-quota";
+import { eventHasWriterHistory } from "@/lib/event-deletion";
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, Calendar, User as UserIcon, Clock, ShieldAlert } from "lucide-react";
+import { Calendar, User as UserIcon, Clock, ShieldAlert } from "lucide-react";
 import BulkUploader from "./BulkUploader";
 import ProcessingDriver from "./ProcessingDriver";
 import GalleryGrid from "./GalleryGrid";
 import PublishToggle from "./PublishToggle";
+import UploadUsage from "./UploadUsage";
+import EventDeletion from "./EventDeletion";
+
+export const maxDuration = 60;
 
 export default async function EventDetailsPage({
   params,
@@ -32,6 +39,7 @@ export default async function EventDetailsPage({
           width: true,
           height: true,
           fileName: true,
+          fileSize: true,
           originalKey: true,
           processingAttempts: true,
           processingLeaseExpiresAt: true,
@@ -50,6 +58,17 @@ export default async function EventDetailsPage({
     notFound(); // Important: we return 404 to avoid leaking existence of other users' events
   }
 
+  if (event.deletionRequestedAt) {
+    const awaitingWriters = !event.fencedStorageWrites && await eventHasWriterHistory(id);
+    return (
+      <div className="space-y-4">
+        <Link href="/dashboard" className="text-sm font-medium text-blue-700 hover:underline">Back to events</Link>
+        <h1 className="break-words text-3xl font-bold text-gray-900">{event.name}</h1>
+        <EventDeletion id={id} name={event.name} pendingDeletion awaitingWriters={awaitingWriters} fenced={event.fencedStorageWrites} photoRows={event.photos.length} readyBytes={event.storageBytes.toString()} />
+      </div>
+    );
+  }
+
   if (!matchesReadyPhotoCounters(event, event.photos)) {
     const counters = await repairOwnerEventCounters(id, account.id);
     if (!counters) notFound();
@@ -60,15 +79,19 @@ export default async function EventDetailsPage({
   // observation time keeps initial client hydration deterministic at lease boundaries.
   // eslint-disable-next-line react-hooks/purity
   const initialObservedAt = Date.now();
+  const isExpired = Boolean(event.expiryDate && event.expiryDate.getTime() < initialObservedAt);
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center">
-          <Link href="/dashboard" className="mr-4 text-gray-500 hover:text-gray-700">
-            <ArrowLeft className="h-6 w-6" />
-          </Link>
-          <h1 className="text-3xl font-bold text-gray-900">{event.name}</h1>
+      <div>
+        <Link href="/dashboard" className="text-sm font-medium text-blue-700 hover:underline">Back to events</Link>
+        <div className="mt-2 flex flex-wrap items-start justify-between gap-3">
+          <h1 className="min-w-0 text-3xl font-bold text-gray-900 [overflow-wrap:anywhere]">{event.name}</h1>
+          {!event.isBlocked && (
+            <Link href={`/dashboard/events/${id}/edit`} className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
+              Edit event details
+            </Link>
+          )}
         </div>
       </div>
 
@@ -93,32 +116,31 @@ export default async function EventDetailsPage({
 
       <PublishToggle
         eventId={event.id}
-        initialStatus={event.status as "DRAFT" | "PUBLISHED"}
+        isPublished={event.status === "PUBLISHED"}
         publicId={event.publicId}
         eventName={event.name}
         clientName={event.clientName}
-        expiryDate={event.expiryDate ? event.expiryDate.toISOString() : null}
+        isExpired={isExpired}
+        hasReadyPhotos={event.photoCount > 0}
+        isPasswordProtected={event.galleryPasswordHash !== null}
         isBlocked={event.isBlocked}
-        blockedReason={event.blockedReason}
       />
 
       <div className="bg-white shadow rounded-lg overflow-hidden">
-        <div className="px-6 py-5 border-b border-gray-200">
-          <h3 className="text-lg leading-6 font-medium text-gray-900">Event Details</h3>
-        </div>
-        <div className="px-6 py-5">
-          <dl className="grid grid-cols-1 gap-x-4 gap-y-8 sm:grid-cols-2">
+        <div className="p-4 sm:px-6">
+          <h2 className="sr-only">Event details</h2>
+          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="sm:col-span-1">
               <dt className="text-sm font-medium text-gray-500 flex items-center">
                 <UserIcon className="h-4 w-4 mr-2" /> Client Name
               </dt>
-              <dd className="mt-1 text-sm text-gray-900">{event.clientName}</dd>
+              <dd className="mt-1 text-sm text-gray-900 [overflow-wrap:anywhere]">{event.clientName}</dd>
             </div>
             <div className="sm:col-span-1">
               <dt className="text-sm font-medium text-gray-500 flex items-center">
                 <Calendar className="h-4 w-4 mr-2" /> Event Date
               </dt>
-              <dd className="mt-1 text-sm text-gray-900">{event.date.toLocaleDateString()}</dd>
+              <dd className="mt-1 text-sm text-gray-900">{formatEventDate(event.date)}</dd>
             </div>
             <div className="sm:col-span-1">
               <dt className="text-sm font-medium text-gray-500 flex items-center">
@@ -126,35 +148,18 @@ export default async function EventDetailsPage({
               </dt>
               <dd className="mt-1 text-sm text-gray-900">
                 {event.expiryDate
-                  ? `${event.expiryDate.toLocaleDateString()}${
-                      new Date() > new Date(event.expiryDate) ? " (Expired)" : ""
-                    }`
-                  : "No expiration"}
+                  ? `${formatGalleryExpiry(event.expiryDate)}${isExpired ? " (expired)" : ""}`
+                  : "No scheduled expiry"}
               </dd>
-            </div>
-            <div className="sm:col-span-1">
-              <dt className="text-sm font-medium text-gray-500">Administrative Status</dt>
-              <dd className="mt-1 text-sm text-gray-900">
-                {event.isBlocked ? (
-                  <span className="text-red-600 font-semibold">Blocked</span>
-                ) : (
-                  <span className="text-green-600 font-semibold">Normal (Unblocked)</span>
-                )}
-              </dd>
-            </div>
-            <div className="sm:col-span-1">
-              <dt className="text-sm font-medium text-gray-500">Internal ID</dt>
-              <dd className="mt-1 text-sm text-gray-900 font-mono">{event.id}</dd>
-            </div>
-            <div className="sm:col-span-1">
-              <dt className="text-sm font-medium text-gray-500">Public ID</dt>
-              <dd className="mt-1 text-sm text-gray-900 font-mono">{event.publicId}</dd>
             </div>
           </dl>
         </div>
       </div>
-      
-      <ProcessingDriver key={event.id} eventId={event.id} initialBlocked={event.isBlocked} initialObservedAt={initialObservedAt} initialPhotos={event.photos.map((photo) => ({
+
+      <UploadUsage usage={summarizeOriginalUsage(event.photos)} />
+      {!event.isBlocked && <BulkUploader key={`uploads-${event.id}`} eventId={event.id} />}
+
+      <ProcessingDriver key={`processing-${event.id}`} eventId={event.id} initialBlocked={event.isBlocked} initialObservedAt={initialObservedAt} initialPhotos={event.photos.map((photo) => ({
         id: photo.id, fileName: photo.fileName, status: photo.status, processingAttempts: photo.processingAttempts,
         canCheckUpload: photo.status === "PENDING" && !!photo.originalKey,
         processingError: photo.processingError ? safeProcessingError(photo.processingError, "The previous processing attempt did not finish successfully.") : null,
@@ -162,27 +167,12 @@ export default async function EventDetailsPage({
         updatedAt: photo.updatedAt.toISOString(),
       }))} />
 
-      {!event.isBlocked && (
-        <>
-          <div className="bg-blue-50 border-l-4 border-blue-400 p-4">
-            <div className="flex">
-              <div className="ml-3">
-                <p className="text-sm text-blue-700">
-                  Bulk Photo Uploader is active.
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <BulkUploader key={event.id} eventId={event.id} />
-        </>
-      )}
-
       <div className="pt-8 border-t border-gray-200">
-        <h2 className="text-2xl font-bold text-gray-900 mb-6">Photographer Gallery</h2>
+        <h2 className="text-2xl font-bold text-gray-900 mb-6">Gallery preview</h2>
         <GalleryGrid photos={event.photos.map((photo) => ({ id: photo.id, fileName: photo.fileName, status: photo.status,
           thumbKey: photo.thumbKey, webKey: photo.webKey, width: photo.width, height: photo.height }))} eventId={id} />
       </div>
+      {!event.isBlocked && <EventDeletion id={id} name={event.name} pendingDeletion={false} fenced={event.fencedStorageWrites} photoRows={event.photos.length} readyBytes={event.storageBytes.toString()} />}
     </div>
   );
 }

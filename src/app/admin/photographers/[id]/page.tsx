@@ -1,8 +1,10 @@
 import { requireAdmin } from "@/lib/auth-guards";
 import { prisma } from "@/lib/db";
+import { retainedEventLimit } from "@/lib/photographer-pilot";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import PhotographerStatusControl from "./PhotographerStatusControl";
+import RecoveryControl from "./RecoveryControl";
 import {
   ArrowLeft,
   User,
@@ -26,11 +28,14 @@ function formatBytes(bytes: bigint | number): string {
 
 export default async function PhotographerDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ admitted?: string }>;
 }) {
   const adminAccount = await requireAdmin();
   const { id } = await params;
+  const { admitted } = await searchParams;
 
   const [photographer, auditLogs] = await Promise.all([
     prisma.photographer.findUnique({
@@ -58,6 +63,7 @@ export default async function PhotographerDetailPage({
 
   const totalPhotoCount = photographer.events.reduce((sum, e) => sum + e.photoCount, 0);
   const totalStorageBytes = photographer.events.reduce((sum, e) => sum + e.storageBytes, BigInt(0));
+  const limit = retainedEventLimit();
 
   return (
     <div className="space-y-6">
@@ -70,6 +76,8 @@ export default async function PhotographerDetailPage({
           <ArrowLeft className="h-4 w-4 mr-1" /> Back to Photographers Directory
         </Link>
       </div>
+
+      {admitted === "1" && <p role="status" className="rounded-md bg-green-50 p-3 text-sm text-green-900">Photographer admitted. They can now sign in.</p>}
 
       {/* Profile Header Card */}
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-6">
@@ -142,10 +150,11 @@ export default async function PhotographerDetailPage({
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
         <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-sm">
           <div className="flex items-center justify-between text-gray-500">
-            <span className="text-xs font-medium uppercase tracking-wider">Events</span>
+            <span className="text-xs font-medium uppercase tracking-wider">Retained events</span>
             <Calendar className="h-4 w-4 text-emerald-600" />
           </div>
-          <p className="text-2xl font-bold text-gray-900 mt-2">{photographer.events.length}</p>
+          <p className="text-2xl font-bold text-gray-900 mt-2">{photographer.events.length} of {limit ?? "—"}</p>
+          {limit !== null && <p className="mt-1 text-xs text-gray-600">{Math.max(0, limit - photographer.events.length)} slots remaining</p>}
         </div>
         <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-sm">
           <div className="flex items-center justify-between text-gray-500">
@@ -156,10 +165,11 @@ export default async function PhotographerDetailPage({
         </div>
         <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-sm">
           <div className="flex items-center justify-between text-gray-500">
-            <span className="text-xs font-medium uppercase tracking-wider">Storage Consumed</span>
+            <span className="text-xs font-medium uppercase tracking-wider">READY photo storage</span>
             <HardDrive className="h-4 w-4 text-indigo-600" />
           </div>
           <p className="text-2xl font-bold text-gray-900 mt-2">{formatBytes(totalStorageBytes)}</p>
+          <p className="mt-1 text-xs text-gray-600">READY originals and derivatives; excludes upload reservations.</p>
         </div>
       </div>
 
@@ -197,6 +207,8 @@ export default async function PhotographerDetailPage({
         )}
       </div>
 
+      {photographer.role === "PHOTOGRAPHER" && <RecoveryControl photographerId={photographer.id} />}
+
       {/* Photographer's Events Table */}
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
         <div className="px-6 py-4 border-b border-gray-200">
@@ -217,7 +229,7 @@ export default async function PhotographerDetailPage({
                   <th className="px-6 py-3 text-left">Date</th>
                   <th className="px-6 py-3 text-left">Status</th>
                   <th className="px-6 py-3 text-left">Photos</th>
-                  <th className="px-6 py-3 text-left">Storage</th>
+                  <th className="px-6 py-3 text-left">READY photo storage</th>
                   <th className="px-6 py-3 text-right">Action</th>
                 </tr>
               </thead>
@@ -238,7 +250,9 @@ export default async function PhotographerDetailPage({
                         >
                           {e.status}
                         </span>
-                        {e.isBlocked && (
+                        {e.deletionRequestedAt ? (
+                          <span className="rounded bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900">Deletion pending</span>
+                        ) : e.isBlocked && (
                           <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200">
                             BLOCKED
                           </span>
