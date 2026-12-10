@@ -1,6 +1,6 @@
 # Gallery — Current State
 
-_Last updated: 2026-12-07_
+_Last updated: 2026-12-10_
 
 ## Product Overview
 White-label, ad-free photo gallery platform for Indian wedding, event, and portrait photographers.
@@ -13,6 +13,56 @@ White-label, ad-free photo gallery platform for Indian wedding, event, and portr
 Production application: `https://gallery-peach-gamma-87.vercel.app`
 
 Active production deployment: `dpl_Dk3dHpBCUJHaca8vafqBGVcKtVa7`. GitHub `main` contains the byte-exact optimized application commit `ffd3b2f8836acfa31620e3a568a53b55cc2663c9`. The documentation follow-up preserves that application source. [Vercel production deployment](https://vercel.com/divyang-pipaliyas-projects/gallery/Dk3dHpBCUJHaca8vafqBGVcKtVa7)
+
+### Commercial Readiness V1 Task 7.1 — local release candidate, not promoted
+
+- Consolidated application commit `52bee1a25314ed651566cf2b0d78ce7e5e70a836` (tree `c9abaf4afa491308000dcbaf0d039266279eaca2`). The [release preparation report](docs/commercial-readiness-v1-release-preparation.md) records verification, migration hashes, the three incompatible deployments and the bounded cutover. The [operator decision sheet](docs/commercial-readiness-v1-pilot-decisions.md) remains unpublished policy.
+- Keep the current release unchanged until the production migration ledger, backup and R2 lifecycle can be verified and the containment/promotion window is explicitly approved. No migration, production settings change, deployment or GitHub push was performed.
+
+### Commercial Readiness V1 Task 6.1 — account security and recovery, development only, not deployed
+
+- Photographers can change their own password. Active administrators can issue a verified photographer a 30-minute, single-use recovery code without lifting a suspension. Both flows revoke old account sessions through a live PostgreSQL revision check and leave client gallery credentials separate.
+- The additive migration and [account recovery report](docs/photographer-account-recovery-v1.md) record compatibility, verification, supervised initial credential handoff and production ordering. Older JWTs require re-login; a release must not leave older unversioned readers or writers reachable.
+
+### Commercial Readiness V1 Task 6 — landing page and onboarding, development only, not deployed
+
+- The homepage explains branded, mobile and password-protected delivery. A public synthetic sample reuses the client viewer without reading real gallery data. The photographer dashboard guides the first event using existing state.
+- Pricing, privacy, terms and consolidated production release steps are documented in the [Task 6 report](docs/photographer-experience-v1.md). Draft policies are not published; administrator-assisted recovery is a separate Task 6.1 development change.
+
+### Commercial Readiness V1 Task 5.1 — storage write fencing, development only, not deployed
+
+- When `GALLERY_FENCED_STORAGE_WRITES=1`, newly created events use create-only original and versioned derivative writes. Deletion verifies empty write-blocking markers at their keys, then removes the event and releases one slot. The markers remain so older requests cannot restore content or reuse keys.
+- Legacy writer history still holds deletion pending; wait-based promotion is not supported. Retire old writers and exclude markers from lifecycle deletes before a separate rollout. See the [storage fencing report](docs/event-storage-fencing-v1.md).
+
+### Commercial Readiness V1 Task 5 — safe deletion lifecycle, development only, not deployed
+
+- Owners can request irreversible deletion and retry scoped cleanup. Deletion immediately closes app access, revokes gallery sessions and blocks new writers. The event still counts until its R2 prefixes are verified empty and its rows are atomically removed.
+- Existing PUT and worker authorizations lack definitive physical settlement evidence. Events with writer history remain deletion pending, even after expiry; automatic completion is limited to events without recorded application writers. See the [event deletion report](docs/event-deletion-v1.md) for the development migration, verification and next step.
+
+### Commercial Readiness V1 Task 4 — development only, not deployed
+
+- Default account allowance is three retained events. A photographer-row lock serializes the count and creation; all owned events count regardless of publication, expiry or administrative block. Existing above-limit accounts keep their events and access.
+- Public photographer signup is closed by default. An active administrator can admit a photographer and record the admission atomically in the audit log. Existing logins and client gallery access are unchanged. No migration was needed.
+- See the [controlled pilot implementation and verification report](docs/photographer-pilot-access-v1.md). Verified permanent event and object deletion is the next task.
+
+### Commercial Readiness V1 Task 3 — development only, not deployed
+
+- Event upload registration enforces configurable defaults of 10 GB in original bytes and 3,000 registered photos under the existing parent-row locks. Pending, failed and abandoned registrations retain capacity; retries and duplicates do not reserve capacity again.
+- Presigned original PUTs bind Content-Length as well as MIME and the create-only condition. HEAD verification and existing retry behavior remain in place. The event dashboard displays committed, reserved and available original capacity without changing READY-only operational storage accounting.
+- No migration was needed. Per-account aggregate exposure remains a separate pilot gate. See the [event quota implementation and verification report](docs/event-upload-quotas-v1.md).
+
+### Commercial Readiness V1 Task 2 — development only, not deployed
+
+- New events recommend a gallery password; existing events remain link-accessible unless the owner opts in. Clients unlock a protected gallery without creating an account. The existing link, WhatsApp sharing and QR code are unchanged and do not include a password.
+- Gallery pages, thumbnails, previews and originals enforce the same access decision. Browser sessions last at most 24 hours and are revoked for access-setting changes, unpublication, or administrative blocking. Password verification is rate-limited through PostgreSQL.
+- The new additive migration was applied only to the verified Seoul development database. Production continues to use the deployed pre-Commercial-Readiness version. See the [private gallery access report](docs/private-gallery-access-v1.md) for migration, verification and remaining pilot limits.
+
+### Commercial Readiness V1 Task 1 — development only, not deployed
+
+- Product homepage, responsive photographer navigation, clearer first-event and Brand Kit workflows, and owner-only event editing are in the development working tree.
+- Publication now requires a ready photo and an unexpired event. The owner and client see expiry in IST. Sharing explains that anyone holding the link can view and download; expiry and unpublishing stop new access but do not delete photos or recall copies.
+- The client viewer now offers keyboard-accessible photo controls, preview loading/retry, and guidance when a gallery link is unavailable. Private object delivery, admin restrictions, schema, upload and processing mechanics, and production TLS enforcement were not changed.
+- This supports supervised walkthroughs with synthetic or explicitly approved non-sensitive material, not sensitive client delivery or unattended self-service. See the [product experience audit](docs/commercial-readiness-v1-product-audit.md) for verification, evidence, and pilot gates.
 
 ### Database and Dashboard Performance V1 milestone closed on 6 December 2026
 
@@ -66,7 +116,7 @@ See the [Processing Reliability V1 deployment at `2d12d07`](https://vercel.com/d
 - The public gallery and the photographer event page load the whole photo list in one query. Admin lists use offset pages. A large gallery pays that cost on every view.
 
 ### Deferred V2
-From `Photography Platform — V1 & V2 Product Scope.md`: client favorites and selection, comments, approval, a separate client portal, gallery passwords, AI face search, video, CRM, invoices, subscriptions, affiliates, team accounts, archive/restore, and a profitability dashboard. The original V1 plan also excluded ZIP / download-all. Those are not in the codebase.
+From `Photography Platform — V1 & V2 Product Scope.md`: client favorites and selection, comments, approval, a separate client portal, AI face search, video, CRM, invoices, subscriptions, affiliates, team accounts, archive/restore, and a profitability dashboard remain deferred. The original V1 plan excluded ZIP / download-all, which is also absent. Gallery passwords were originally deferred but are now implemented in development by Commercial Readiness V1 Task 2.
 
 ### Repository publication
 

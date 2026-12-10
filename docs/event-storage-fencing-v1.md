@@ -1,0 +1,51 @@
+# Commercial Readiness V1 Storage Write Fencing
+
+> Screenshot evidence is retained locally and excluded from the release commits.
+
+**Task 5.1 · Development only**
+
+Ordinary galleries created and uploaded **under the fenced writer protocol** can remove their photographs, delete the event and recover its retained-event slot. Empty write-blocking objects remain at their R2 keys. Galleries from before this protocol are not recertified automatically; those with legacy writer history remain deletion pending.
+
+## Mechanism and coverage
+
+On the deletion request, the existing photographer/event locks restrict the event, revoke client access, and prevent new upload signing, verification, processing leases and publication. Previously admitted writes may still be in flight. Cloudflare documents that create-only conditions are evaluated against the object present at commit, not its state at request start. The deletion worker therefore **replaces** each relevant object with a zero-byte marker using a single `PutObject`. It never deletes the target first. A create-only PUT that commits before replacement is erased by the replacement; one that tries afterward cannot overwrite the marker. A fresh `HeadObject` checks the empty body and expected generic metadata. [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/#atomicity) · [R2 write and read consistency](https://developers.cloudflare.com/r2/reference/consistency/)
+
+| Writer or deleter | Coverage |
+| --- | --- |
+| Original upload and recovery | The existing presign path still binds `If-None-Match: *`, MIME and length. The canonical UUID-only original key is fenced for every retained photo row, including missing and pending originals. |
+| WebP and thumbnail processing | The worker carries the event’s protocol bit from the locked claim. Both F1 derivative PUTs are create-only and use a separate `_f1_a<attempt>.webp` suffix. |
+| Delayed and retried attempts | Deletion enumerates **both prospective derivative keys for every allocated attempt**, not just the latest successful keys or objects that happen to list. Allocation is monotonic and stops when deletion blocks the event. |
+| Orphans and namespace mismatches | After fencing prospective keys, deletion scans both exact event prefixes. It replaces recognized F1 orphans and stops on unexpected keys, including legacy derivative names in an F1 prefix. It never touches another event or studio branding. |
+| Worker compensation | For an F1 attempt key the same worker cleanup routine replaces content with a marker; it does not delete the key. A late compensation therefore cannot reopen the key. Legacy attempt cleanup is unchanged and uses the legacy key format. |
+| Concurrent deletion or retry | Replacement is idempotent. A saved cursor advances only after the matching batch is verified and the photographer/event locks are reacquired. If either storage or database work fails, the slot remains occupied and the batch can be retried. |
+
+Cleanup checks up to 48 scheduled targets per call in groups of eight, with a shared storage deadline. Verified keys stay fenced across calls. The final database transaction removes the event and photo records and writes one `EVENT_DELETED` audit entry noting that photograph content was removed and markers were retained. This releases the slot exactly once. The owner sees the retained-marker consequence both before confirmation and on success. Older unused events can still use Task 5’s verified physical-empty cleanup path.
+
+## Retention, metadata and operating cost
+
+Markers are zero-byte objects with `application/octet-stream`, `Cache-Control: no-store` and one constant custom marker field. Replacement clears previous object metadata; verification rejects extra custom fields or content-disposition, encoding, language, expiry or redirect values. Marker keys contain only opaque internal UUIDs, category names and attempt ordinals—not client or photographer names, original filenames, emails, credentials or photo contents. Audit history still records the internal event ID. Already downloaded copies and historical backups remain outside this workflow.
+
+There is no marker expiry or removal path. Do not delete them merely because upload URLs or worker leases expired, and do not run lifecycle expiration or external prefix cleanup over marker keys. They preserve key occupancy after database rows disappear; the application does not reuse event or photo identifiers. “Photos deleted” removes the photograph bodies and their object metadata, **not** every R2 object. Expect one marker per registered original plus two per allocated processing attempt and any distinct covered orphans. Failed-attempt compensation can also leave markers before event deletion. Every replacement and listing uses R2 Class A operations, verification uses Class B HEAD requests, and retries add operations. Authenticated conditional PUTs rejected with 412 can also count toward Class A. Zero-byte bodies do not eliminate object-count or listing overhead; charges depend on the configured storage class and free tier. [R2 pricing](https://developers.cloudflare.com/r2/pricing/)
+
+## Migration and deployment compatibility
+
+[The additive migration](../prisma/migrations/20261209010000_event_storage_fencing/migration.sql) adds a protocol bit and nullable checkpoint. It applied only to verified Seoul development Postgres. All 25 pre-existing events were preserved and none was flagged. Applied SQL SHA-256: `cde607d4f67aa9543e00a9718ca0d8f6f0de41c861580ac1c811bbcb100c3791`.
+
+Set the server-only `GALLERY_FENCED_STORAGE_WRITES=1` for **new event creation only**, and only after draining and retiring older write-capable deployments, background workers, and deletion endpoints that can reach these buckets or database. Install the schema first. Existing F1 events continue using their recorded protocol even if new F1 admission is switched off. Rollback must not reintroduce old storage writers. Versioned derivative names keep legacy cleanup code away from F1 derivative keys, but do not make a mixed deployment safe: older builds could still produce legacy objects for a new event. Verify bucket lifecycle rules keep markers outside expiration, and keep their prefixes out of bulk deletes and external writers.
+
+Historical derivatives were written unconditionally and old compensation could unconditionally delete their keys. Old originals may also predate create-only signing. A marker cannot fence those writers safely. Do not set the bit on an existing event manually. Until reliable settlement evidence exists for that cohort, its pending records and quota slots remain in place. No production resources, credentials, deployments, Git remotes or Vercel connections were modified.
+
+## Source references
+
+- [Storage markers](../src/lib/storage-write-marker.ts), [fenced key format](../src/lib/storage-fence-keys.ts), [bounded R2 fencing](../src/lib/event-storage-fencing.ts), [worker](../src/lib/processing.ts).
+- [Event creation](../src/app/dashboard/events/actions.ts), [deletion service](../src/lib/event-deletion.ts), [confirmation message](../src/app/dashboard/events/[id]/EventDeletion.tsx), [focused tests](../tests/storage-fencing.test.js).
+
+## Verification
+
+- **Ordinary gallery in Chromium:** the photographer created the event in the UI, uploaded a synthetic JPEG through the normal presigned PUT flow, waited for READY WebP and thumbnail variants, published the password-protected gallery, and unlocked it as a client. The same photographer deleted the gallery through the typed-confirmation screen. PostgreSQL showed the event and photo rows absent, exactly one deletion audit entry, and the retained-event count down by one. The old client session and direct download endpoint both returned HTTP 404.
+- **Actual R2 overlap:** a second original URL came from the normal browser registration flow. The test sent the first part of that body over HTTPS and paced subsequent chunks while the app deleted the event; it used the same test method for a create-only derivative at a missing, attempt-specific key. PostgreSQL worker admission for the delayed derivative was simulated, but the derivative PUT and its response were from real R2. Both keys were absent before the deletion action. After marker verification, completing both real requests returned **412 / 412**. Full-body replays of the earlier original and derivative authorizations also returned **412**. A real call to the stale worker cleanup routine left the derivative marker in place.
+- **Scope and metadata:** verified seven target markers, including missing keys and a listed attempt-specific orphan. The orphan’s synthetic custom metadata and content-disposition were gone. The neighbor’s original, WebP, thumbnail and the shared logo had identical SHA-256 hashes before and after target deletion.
+- **Regression and failure checks:** 295 offline checks passed; five development-only checks were skipped in that run. All three focused fencing checks and all three previous deletion checks passed with guarded development PostgreSQL. A simulated per-key storage failure did not advance the cursor. A forced final audit/database failure rolled back row removal, and two concurrent retries released exactly one slot. Tests also rejected legacy objects in a certified prefix. TypeScript and scoped ESLint passed.
+- **Fixture cleanup:** the local server was stopped. Cleanup used the fenced deletion service for the remaining synthetic events and verified that the three test accounts, all six test events and their photo rows, three branding records and logo objects, three gallery rate rows and 12 test audit rows were gone. All 30 remaining fixture event objects were independently verified as zero-byte markers and intentionally left in place. No fixture marker was deleted.
+- **Bucket policy visibility:** both development buckets returned HTTP 403 for the read-only lifecycle configuration request. The tests verify live marker state and resistance to stale writes, not the absence of a provider lifecycle rule. Verify that rule with authorized bucket administration before rollout; no bucket policy was changed.
+- Deletion confirmation result captured at 390px.

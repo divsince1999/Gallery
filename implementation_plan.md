@@ -2,6 +2,34 @@
 
 This document outlines the finalized, strict-scope technical implementation plan for Version 1 of the photo gallery platform.
 
+## Release preparation — Commercial Readiness V1
+
+Tasks 1–6.1 are frozen in a single [release candidate and cutover record](docs/commercial-readiness-v1-release-preparation.md), with a separate [unpublished pilot decision sheet](docs/commercial-readiness-v1-pilot-decisions.md). Production is still on Performance V1. Do not migrate, promote or publish without the verified prerequisites and a separately authorized operation.
+
+## Development follow-on — Commercial Readiness V1 Account Recovery
+
+Task 6.1 adds an account-session revision, photographer password changes and administrator-assisted recovery using an expiring, single-use code. The [account recovery report](docs/photographer-account-recovery-v1.md) records the development migration, verified handoff, and release ordering. Older JWTs are rejected; client gallery credentials and the existing production release are unchanged.
+
+## Development follow-on — Commercial Readiness V1 Photographer Experience
+
+Task 6 adds a product landing page, static synthetic demonstration through the existing gallery viewer, and a first-gallery dashboard guide without a migration. The [Task 6 report](docs/photographer-experience-v1.md) contains unpublished commercial and privacy drafts, supervised credential handoff, and the consolidated production release checklist. No release was performed.
+
+## Development follow-on — Commercial Readiness V1 Event Deletion
+
+Task 5 adds a durable owner deletion request, reuses the write/access barrier, and verifies tightly scoped R2 cleanup before removing the event and releasing its slot. Events with previously admitted upload or worker history stay pending because the current storage protocols cannot prove settlement. No expiry-driven deletion was added. See the [deletion implementation and verification report](docs/event-deletion-v1.md).
+
+## Implemented follow-on milestone — Commercial Readiness V1 Photographer Pilot Access
+
+Task 4 adds a development-only default of three retained events per photographer, enforced during event creation under the photographer lock and without a migration. All event states count. Public signup is closed by default and the existing administrator can create photographer accounts with an atomic audit entry. Existing accounts and gallery access are unchanged. See the [pilot access implementation and verification report](docs/photographer-pilot-access-v1.md).
+
+## Implemented follow-on milestone — Commercial Readiness V1 Event Upload Quotas
+
+Task 3 adds development-only, server-configurable event budgets of 10 GB in original bytes and 3,000 registrations. Pending and failed registrations keep their reservation. The existing event lock serializes admission and deduplication; existing recoveries do not reserve again. Direct PUTs bind the declared Content-Length and still require the create-only condition and post-transfer HEAD. No schema or migration change was required. See the [event quota implementation and verification report](docs/event-upload-quotas-v1.md).
+
+## Implemented follow-on milestone — Commercial Readiness V1 Private Gallery Access
+
+Task 2 adds optional password protection in development. It supersedes the original plan’s exclusion of gallery passwords, while retaining link access for existing events and excluding client accounts. Access changes do not rotate the public link. Password verification uses PostgreSQL rate limits and issues a short, revision-bound browser credential; page and signed-media authorization enforce the same policy. The one additive migration was applied only in development. See the [implementation and verification report](docs/private-gallery-access-v1.md). The remaining V1 sections below describe the historical baseline.
+
 ## Implemented follow-on milestone — Database and Dashboard Performance V1
 
 Performance V1 was implemented and cut over on 6 December 2026. It reduces database work for upload registration, verification, status requests, and dashboard views while preserving owner checks, event-locked counter reconciliation, and processing leases. The production schema and migrations are unchanged. The original V1 plan below remains the historical implementation baseline.
